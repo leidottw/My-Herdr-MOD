@@ -8,7 +8,8 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const fixture = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "my-herdr-mod-ci-"));
+const normalize = (p) => fs.realpathSync.native(p).replace(/^\\\\\?\\/, "");
+const fixture = fs.mkdtempSync(path.join(normalize(os.tmpdir()), "my-herdr-mod-ci-"));
 const origin = path.join(fixture, "origin");
 const checkout = path.join(fixture, "source with spaces");
 const home = path.join(fixture, "app home");
@@ -120,7 +121,7 @@ try {
     call("/bin/bash", ["-s", "--", origin], { input: fs.readFileSync(path.join(repo, "install.sh")) });
   }
   assert.deepEqual(json(shared), { layout: "my-herdr-mod", other: { zoom: 1 } });
-  assert.equal(fs.realpathSync.native(json(path.join(state, "update-source.json")).checkout), fs.realpathSync.native(checkout));
+  assert.equal(normalize(json(path.join(state, "update-source.json")).checkout), normalize(checkout));
   assert.equal(call("git", ["-C", checkout, "rev-parse", "HEAD"]).stdout.trim(), original);
   assert.match(deploy("status"), /matches this checkout/);
 
