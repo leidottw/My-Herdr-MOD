@@ -130,7 +130,7 @@ try {
   const approved = git("rev-parse", "HEAD");
 
   const source = fs.readFileSync(path.join(repo, "mods/my-herdr-mod-tabs/updates.js"), "utf8")
-    .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+    .replace(/\r\n/g, "\n").replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
   const commands = [];
   const jobs = [];
   const values = new Map();
