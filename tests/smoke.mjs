@@ -21,6 +21,13 @@ const env = {
   MY_HERDR_MOD_CHECKOUT: checkout, MY_HERDR_MOD_REPO: origin, MY_HERDR_TEST_WINDOW: "closed",
   GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${origin}.insteadOf`, GIT_CONFIG_VALUE_0: repositoryUrl,
 };
+if (process.platform === "win32") {
+  // Node launches Windows PowerShell indirectly. Let it rebuild its module
+  // path instead of inheriting PowerShell 7 modules from the Actions shell.
+  for (const name of Object.keys(env)) {
+    if (name.toUpperCase() === "PSMODULEPATH") delete env[name];
+  }
+}
 const shared = path.join(home, "shared.json");
 const state = path.join(home, ".my-herdr-mod");
 const modFile = "mods/my-herdr-mod-tabs/main.js";
