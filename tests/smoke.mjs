@@ -163,7 +163,7 @@ try {
       }
       if (command === "/bin/bash" || command === "powershell.exe") {
         commands.push(args);
-        deployCalls.push({ command, args, on: options?.on ?? null });
+        deployCalls.push({ command, args, on: options?.on ?? null, timeout: options?.timeout ?? null });
         return { code: 0 };
       }
       const result = call(command, args, { check: false });
@@ -189,6 +189,7 @@ try {
   updates.apply(cx);
   await Promise.all(jobs.splice(0));
   assert.equal(commands.length, 1);
+  assert.ok(commands[0].includes(windows ? "-Background" : "--background"));
   assert.equal(commands[0].at(-1), approved);
 
   fs.appendFileSync(path.join(origin, modFile), "\n// newer unapproved update\n");
@@ -304,23 +305,37 @@ try {
   await Promise.all(jobs.splice(0));
   assert.equal(updates.offer?.machine, "remote-box");
   assert.equal(updates.offer?.revision, latest);
+
+  const normalExec = sandbox.exec;
+  sandbox.exec = async (command, args, options) => {
+    const reply = await normalExec(command, args, options);
+    if ((command === "/bin/bash" || command === "powershell.exe") && options?.on === "remote-box" && args.includes("update")) {
+      return { code: 1, stdout: "", stderr: "fatal: mock update failure\n" };
+    }
+    return reply;
+  };
   updates.apply(cx);
   await Promise.all(jobs.splice(0));
+  sandbox.exec = normalExec;
   assert.equal(deployCalls.length, 1);
   assert.equal(deployCalls[0].on, "remote-box");
-  assert.equal(deployCalls[0].args.at(-1), latest);
+  assert.equal(deployCalls[0].timeout, 120000);
+  assert.ok(!deployCalls[0].args.includes("--background") && !deployCalls[0].args.includes("-Background"));
+  assert.equal(updates.job, null);
+  assert.equal(updates.failed, true);
+  assert.equal(updates.offer?.error, "fatal: mock update failure");
 
-  call("git", ["-C", remoteCheckout, "reset", "--quiet", "--hard", latest]);
-  fs.writeFileSync(path.join(remoteState, "update-status.json"), JSON.stringify({
-    revision: latest,
-    status: "completed",
-    started: Math.floor(Date.now() / 1000) - 5,
-  }));
-  updates.progress(cx);
+  updates.apply(cx);
   await Promise.all(jobs.splice(0));
+  assert.equal(deployCalls.length, 2);
+  assert.equal(deployCalls[1].on, "remote-box");
+  assert.equal(deployCalls[1].timeout, 120000);
+  assert.ok(!deployCalls[1].args.includes("--background") && !deployCalls[1].args.includes("-Background"));
+  assert.equal(deployCalls[1].args.at(-1), latest);
   assert.equal(updates.job, null);
   assert.equal(updates.offer, null);
 
+  call("git", ["-C", remoteCheckout, "reset", "--quiet", "--hard", latest]);
   updates.syncMachines(cx);
   await Promise.all(jobs.splice(0));
   assert.deepEqual(Array.from(updates.installs, item => [item.machine, item.mode]), [

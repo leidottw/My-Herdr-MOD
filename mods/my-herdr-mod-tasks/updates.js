@@ -16,6 +16,10 @@ function joinPath(base, ...parts) {
   return [base.replace(/[\\/]+$/, ""), ...parts].join(sep);
 }
 
+function lastOutputLine(text) {
+  return (text ?? "").split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? "";
+}
+
 function encodePowerShell(command) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const bytes = [];
@@ -407,7 +411,6 @@ export class Updates {
         return;
       }
       const quotePs = value => value.replaceAll("'", "''");
-      const lastLine = text => (text ?? "").split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? "";
       await Promise.all(pending.map(async (item) => {
         try {
           let result;
@@ -449,7 +452,7 @@ export class Updates {
             );
           }
           if (result.code !== 0) {
-            throw new Error(lastLine(result.stderr) || lastLine(result.stdout) || `安裝失敗 (exit ${result.code})`);
+            throw new Error(lastOutputLine(result.stderr) || lastOutputLine(result.stdout) || `安裝失敗 (exit ${result.code})`);
           }
           this.installing = this.installing.filter(entry => entry !== item);
         } catch (err) {
@@ -482,6 +485,7 @@ export class Updates {
     this.offers = [];
     const startedJobs = pending.map(offer => ({
       ...offer,
+      foreground: Boolean(offer.machine),
       since: Date.now(),
       previousStatus: offer.failed ? "failed" : null,
     }));
@@ -489,17 +493,25 @@ export class Updates {
     cx.notify();
     cx.spawn(async (next) => {
       await Promise.all(startedJobs.map(async (job) => {
+        const detached = !job.machine;
         const [command, ...args] = job.platform === "windows"
-          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, "-Background", "-Revision", job.revision]
-          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", "--background", "--revision", job.revision];
+          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, ...(detached ? ["-Background"] : []), "-Revision", job.revision]
+          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", ...(detached ? ["--background"] : []), "--revision", job.revision];
         try {
-          const started = await exec(command, args, job.machine ? { on: job.machine, timeout: 15000 } : { timeout: 15000 });
-          if (started.code !== 0) throw new Error("Could not start update");
-        } catch {
+          const started = await exec(command, args, job.machine ? { on: job.machine, timeout: 120000 } : { timeout: 15000 });
+          if (started.code !== 0) {
+            throw new Error(lastOutputLine(started.stderr) || lastOutputLine(started.stdout) || `更新失敗 (exit ${started.code})`);
+          }
+          if (job.foreground) {
+            this.jobs = this.jobs.filter(item => item !== job);
+            if (job.machine) this.seenMachines.delete(job.machine);
+          }
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
           if (this.jobs.includes(job)) {
             this.jobs = this.jobs.filter(item => item !== job);
             if (!this.offers.some(item => item.key === job.key)) {
-              this.offers = [...this.offers, { ...job, failed: true }];
+              this.offers = [...this.offers, { ...job, foreground: false, failed: true, error }];
             }
           }
         }
@@ -509,8 +521,8 @@ export class Updates {
   }
 
   progress(cx) {
-    if (!this.jobs.length || this.polling) return;
-    const active = [...this.jobs];
+    const active = this.jobs.filter(job => !job.foreground);
+    if (!active.length || this.polling) return;
     this.polling = true;
     cx.spawn(async (next) => {
       try {
@@ -558,6 +570,9 @@ export class Updates {
       : this.failed
         ? "更新失敗"
         : "My Herdr MOD 有新版";
+    const error = !this.jobs.length && this.failed
+      ? (this.offers.find(item => item.failed && item.error)?.error ?? "")
+      : "";
     const button = (id, text, onClick) => div().id(id).px(8).py(3).rounded(5).bg(theme.chrome)
       .text_size(11.5).text_color(theme.foreground).cursor_pointer()
       .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
@@ -573,6 +588,8 @@ export class Updates {
       .child(h_flex().items_center().justify_between().gap(8)
         .child(div().text_size(12).font_medium().text_color(theme.foreground).child(label))
         .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).tooltip(names.join("、")).child(names.join("、"))))
+      .when(Boolean(error), el => el
+        .child(div().text_size(11.5).text_color(theme.muted).child(error)))
       .when(!this.jobs.length && this.offers.length > 0, el => el
         .child(h_flex().gap(6)
           .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
