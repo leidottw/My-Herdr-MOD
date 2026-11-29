@@ -42,6 +42,14 @@ function selectedAgent() {
   };
 }
 
+function focusedMachine() {
+  const focus = focused();
+  const address = focus?.terminal ?? focus?.agent;
+  if (!address) return null;
+  const split = address.lastIndexOf("/");
+  return split < 0 ? null : address.slice(0, split);
+}
+
 function publishedTasks(value) {
   if (!value) return null;
   try {
@@ -204,8 +212,9 @@ export default class Tasks extends View {
       .when(Boolean(target), el => el.child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(target.name))
         .child(div().max_w(140).truncate().text_size(11).text_color(t.muted).tooltip(target.address).child(target.address))));
-    const upgradeBanner = this.updates.renderUpgradeBanner(t);
-    const installHint = this.updates.renderInstallHint(t, target?.machine ?? null);
+    const activeMachine = target ? target.machine : focusedMachine();
+    const upgradeBanner = this.updates.renderUpgradeBanner(t, activeMachine);
+    const installHint = this.updates.renderInstallHint(t, activeMachine);
     const body = v_flex().id("tasks-scroll").flex_1().min_h(0).px(14).py(10).gap(12).overflow_y_scrollbar();
     if (!items?.length) {
       body.child(div().text_size(12).text_color(t.muted).child(empty));

@@ -390,10 +390,9 @@ export class Updates {
   }
 
   installRemote(cx, machine = null) {
-    if (this.jobs.length) return;
     const pending = machine ? this.installs.filter(item => item.machine === machine) : this.installs;
     if (!pending.length) return;
-    if (pending.some(item => this.installing.some(busy => busy.key === item.key))) return;
+    if (pending.some(item => this.jobs.some(job => job.key === item.key) || this.installing.some(busy => busy.key === item.key))) return;
     this.installs = machine ? this.installs.filter(item => item.machine !== machine) : [];
     this.installing = [...this.installing, ...pending];
     cx.notify();
@@ -467,29 +466,35 @@ export class Updates {
     });
   }
 
-  later(cx) {
-    if (!this.offers.length) return;
+  later(cx, machine = undefined) {
+    const matches = item => machine === undefined || item.machine === machine;
+    const pending = this.offers.filter(matches);
+    if (!pending.length) return;
     const targets = this.readDeferred();
     const until = Date.now() + DEFER_INTERVAL;
-    for (const offer of this.offers) {
+    for (const offer of pending) {
       targets[offer.key] = { revision: offer.revision, until };
     }
     localStorage.setItem("deferredUpdate", JSON.stringify({ targets }));
-    this.offers = [];
+    const pendingSet = new Set(pending);
+    this.offers = this.offers.filter(item => !pendingSet.has(item));
     cx.notify();
   }
 
-  apply(cx) {
-    if (!this.offers.length || this.jobs.length) return;
-    const pending = this.offers;
-    this.offers = [];
+  apply(cx, machine = undefined) {
+    const matches = item => machine === undefined || item.machine === machine;
+    const pending = this.offers.filter(matches);
+    if (!pending.length) return;
+    if (pending.some(offer => this.jobs.some(job => job.key === offer.key))) return;
+    const pendingSet = new Set(pending);
+    this.offers = this.offers.filter(item => !pendingSet.has(item));
     const startedJobs = pending.map(offer => ({
       ...offer,
       foreground: Boolean(offer.machine),
       since: Date.now(),
       previousStatus: offer.failed ? "failed" : null,
     }));
-    this.jobs = startedJobs;
+    this.jobs = [...this.jobs, ...startedJobs];
     cx.notify();
     cx.spawn(async (next) => {
       await Promise.all(startedJobs.map(async (job) => {
@@ -561,17 +566,21 @@ export class Updates {
     });
   }
 
-  renderUpgradeBanner(theme) {
-    if (!this.jobs.length && !this.offers.length) return null;
-    const items = this.jobs.length ? this.jobs : this.offers;
+  renderUpgradeBanner(theme, machine = undefined) {
+    const matches = item => machine === undefined || item.machine === machine;
+    const jobs = this.jobs.filter(matches);
+    const offers = this.offers.filter(matches);
+    if (!jobs.length && !offers.length) return null;
+    const items = jobs.length ? jobs : offers;
     const names = items.map(item => item.machine ?? "本機");
-    const label = this.jobs.length
+    const failed = !jobs.length && offers.some(item => item.failed);
+    const label = jobs.length
       ? "正在更新 My Herdr MOD…"
-      : this.failed
+      : failed
         ? "更新失敗"
         : "My Herdr MOD 有新版";
-    const error = !this.jobs.length && this.failed
-      ? (this.offers.find(item => item.failed && item.error)?.error ?? "")
+    const error = failed
+      ? (offers.find(item => item.failed && item.error)?.error ?? "")
       : "";
     const button = (id, text, onClick) => div().id(id).px(8).py(3).rounded(5).bg(theme.chrome)
       .text_size(11.5).text_color(theme.foreground).cursor_pointer()
@@ -590,20 +599,20 @@ export class Updates {
         .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).tooltip(names.join("、")).child(names.join("、"))))
       .when(Boolean(error), el => el
         .child(div().text_size(11.5).text_color(theme.muted).child(error)))
-      .when(!this.jobs.length && this.offers.length > 0, el => el
+      .when(!jobs.length && offers.length > 0, el => el
         .child(h_flex().gap(6)
-          .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
-          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx)))));
+          .child(button("apply-update", failed ? "重試" : "更新", (_event, cx) => this.apply(cx, machine)))
+          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx, machine)))));
   }
 
-  renderInstallHint(theme, preferredMachine = null) {
+  renderInstallHint(theme, activeMachine = null) {
+    if (!activeMachine) return null;
     const all = [
       ...this.installing.map(item => ({ ...item, busy: true })),
       ...this.installs.map(item => ({ ...item, busy: false })),
     ];
-    if (!all.length) return null;
-    const matched = preferredMachine ? all.filter(item => item.machine === preferredMachine) : [];
-    const entries = matched.length ? matched : all;
+    const entries = all.filter(item => item.machine === activeMachine);
+    if (!entries.length) return null;
     const button = (id, text, onClick) => div().id(id).px(8).py(4).rounded(5).bg(theme.chrome)
       .text_size(11.5).text_color(theme.foreground).cursor_pointer()
       .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);

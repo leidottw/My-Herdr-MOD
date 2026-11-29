@@ -140,7 +140,19 @@ try {
   let machineList = [{ name: null, layout: "ready" }];
   const jobs = [];
   const values = new Map();
+  const makeEl = () => {
+    const el = new Proxy({}, {
+      get(_target, prop) {
+        if (prop === "when") return (cond, fn) => { if (cond) fn(el); return el; };
+        return () => el;
+      },
+    });
+    return el;
+  };
   const sandbox = {
+    div: makeEl,
+    h_flex: makeEl,
+    v_flex: makeEl,
     appHome: () => home,
     machines: () => machineList,
     window: () => ({ platform: windows ? "windows" : "macos" }),
@@ -293,8 +305,16 @@ try {
   }
   assert.equal(updates.offer?.machine, "remote-box");
   assert.equal(updates.offer?.revision, latest);
+  assert.equal(updates.renderUpgradeBanner({}, null), null);
+  assert.equal(updates.renderUpgradeBanner({}, "uninstalled-box"), null);
+  assert.ok(updates.renderUpgradeBanner({}, "remote-box"));
+  assert.equal(updates.renderInstallHint({}, null), null);
+  assert.equal(updates.renderInstallHint({}, "remote-box"), null);
+  assert.ok(updates.renderInstallHint({}, "uninstalled-box"));
 
-  updates.later(cx);
+  updates.later(cx, null);
+  assert.equal(updates.offer?.machine, "remote-box");
+  updates.later(cx, "remote-box");
   assert.equal(updates.offer, null);
   updates.check(cx);
   await Promise.all(jobs.splice(0));
@@ -314,7 +334,7 @@ try {
     }
     return reply;
   };
-  updates.apply(cx);
+  updates.apply(cx, "remote-box");
   await Promise.all(jobs.splice(0));
   sandbox.exec = normalExec;
   assert.equal(deployCalls.length, 1);
@@ -325,7 +345,7 @@ try {
   assert.equal(updates.failed, true);
   assert.equal(updates.offer?.error, "fatal: mock update failure");
 
-  updates.apply(cx);
+  updates.apply(cx, "remote-box");
   await Promise.all(jobs.splice(0));
   assert.equal(deployCalls.length, 2);
   assert.equal(deployCalls[1].on, "remote-box");
