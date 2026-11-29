@@ -135,6 +135,7 @@ try {
   const commands = [];
   const deployCalls = [];
   const probeCalls = [];
+  const remoteInstallCalls = [];
   const remoteHomes = new Map();
   let machineList = [{ name: null, layout: "ready" }];
   const jobs = [];
@@ -146,7 +147,7 @@ try {
     localStorage: { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value) },
     readTextFile: async (file) => fs.readFileSync(file, "utf8"),
     exec: async (command, args, options) => {
-      if (command === "/bin/bash" && args[0] === "-c") {
+      if (command === "/bin/bash" && args[0] === "-c" && args[1]?.startsWith("printf %s ")) {
         probeCalls.push({ command, on: options?.on ?? null });
         if (process.platform === "win32") return { code: 1, stdout: "", stderr: "bash not available" };
         return { code: 0, stdout: remoteHomes.get(options?.on) ?? "", stderr: "" };
@@ -154,6 +155,11 @@ try {
       if (command === "powershell.exe" && args.includes("-Command")) {
         probeCalls.push({ command, on: options?.on ?? null });
         return { code: 0, stdout: `${remoteHomes.get(options?.on) ?? ""}\r\n`, stderr: "" };
+      }
+      if ((command === "/bin/bash" && args[0] === "-c" && args[2] === "remote-install") ||
+          (command === "powershell.exe" && args.includes("-EncodedCommand"))) {
+        remoteInstallCalls.push({ command, args, on: options?.on ?? null });
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (command === "/bin/bash" || command === "powershell.exe") {
         commands.push(args);
@@ -270,6 +276,7 @@ try {
   assert.ok(!probeCalls.some(entry => entry.on === "remote-box"));
   assert.ok(probeCalls.some(entry => entry.on === "uninstalled-box"));
   assert.equal(updates.offer, null);
+  assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
 
   machineList = [
     { name: null, layout: "ready" },
@@ -312,6 +319,73 @@ try {
   await Promise.all(jobs.splice(0));
   assert.equal(updates.job, null);
   assert.equal(updates.offer, null);
+
+  assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
+  updates.dismissInstall(cx);
+  assert.equal(updates.installs.length, 0);
+  updates.check(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.installs.length, 0);
+
+  values.clear();
+  updates.check(cx);
+  await Promise.all(jobs.splice(0));
+  assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
+  updates.installRemote(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(remoteInstallCalls.length, 1);
+  assert.equal(remoteInstallCalls[0].on, "uninstalled-box");
+  assert.equal(updates.installing.length, 0);
+  assert.equal(updates.installs.length, 0);
+  if (process.platform === "win32") {
+    assert.equal(remoteInstallCalls[0].command, "powershell.exe");
+    const decoded = Buffer.from(remoteInstallCalls[0].args.at(-1), "base64").toString("utf16le");
+    assert.match(decoded, new RegExp(repositoryUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.ok(decoded.includes(approved));
+    assert.ok(decoded.includes("MY_HERDR_MOD_ENABLE_HOOKS = '1'"));
+  } else {
+    assert.equal(remoteInstallCalls[0].command, "/bin/bash");
+    assert.equal(remoteInstallCalls[0].args[2], "remote-install");
+    assert.equal(remoteInstallCalls[0].args[3], repositoryUrl);
+    assert.equal(remoteInstallCalls[0].args[4], repositoryUrl);
+    assert.equal(remoteInstallCalls[0].args[5], approved);
+    assert.ok(remoteInstallCalls[0].args[6].includes("MY_HERDR_MOD_ENABLE_HOOKS"));
+  }
+
+  const hookRoot = path.join(fixture, "hook sandbox");
+  const hookHome = path.join(hookRoot, "app home");
+  const hookCheckout = path.join(hookRoot, "source");
+  const fakeCodexHome = path.join(hookRoot, "codex");
+  const fakeClaudeHome = path.join(hookRoot, "claude");
+  fs.mkdirSync(hookRoot, { recursive: true });
+  if (process.platform === "win32") {
+    fs.writeFileSync(path.join(bin, "codex.cmd"), "@echo off\r\n");
+  } else {
+    fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  }
+  const hookEnv = {
+    HOME: hookRoot,
+    USERPROFILE: hookRoot,
+    CODEX_HOME: fakeCodexHome,
+    CLAUDE_CONFIG_DIR: fakeClaudeHome,
+    HERDR_APP_HOME: hookHome,
+    MY_HERDR_MOD_CHECKOUT: hookCheckout,
+    MY_HERDR_MOD_REPO: origin,
+    MY_HERDR_MOD_ENABLE_HOOKS: "1",
+  };
+  if (windows) {
+    call(host, ["-NoProfile", "-NonInteractive", "-Command", "Invoke-Expression ([IO.File]::ReadAllText($env:MY_HERDR_TEST_INSTALLER))"],
+      { extraEnv: { ...hookEnv, MY_HERDR_TEST_INSTALLER: path.join(repo, "install.ps1") } });
+  } else {
+    call("/bin/bash", [], { input: fs.readFileSync(path.join(repo, "install.sh")), extraEnv: hookEnv });
+  }
+  assert.ok(json(path.join(hookHome, ".my-herdr-mod/agent-hooks.json")).codex);
+  const codexHookCommand = json(path.join(fakeCodexHome, "hooks.json")).hooks.SessionStart[0].hooks[0].command;
+  if (windows) {
+    assert.match(Buffer.from(codexHookCommand.split(" ").at(-1), "base64").toString("utf16le"), /sync-tasks/);
+  } else {
+    assert.match(codexHookCommand, /sync-tasks/);
+  }
 
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {

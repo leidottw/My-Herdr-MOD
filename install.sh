@@ -5,7 +5,17 @@ set -euo pipefail
 # GitHub release packaging fills this in with the publishing repository.
 release_repo=''
 release_revision=''
-repository=${1:-${MY_HERDR_MOD_REPO:-$release_repo}}
+release_repo=${release_repo:-${MY_HERDR_MOD_RELEASE_REPO:-}}
+release_revision=${release_revision:-${MY_HERDR_MOD_RELEASE_REVISION:-}}
+enable_hooks=${MY_HERDR_MOD_ENABLE_HOOKS:-}
+repository=''
+for arg in "$@"; do
+    case "$arg" in
+        --enable-hooks) enable_hooks=1 ;;
+        *) [[ -z "$repository" ]] && repository=$arg ;;
+    esac
+done
+repository=${repository:-${MY_HERDR_MOD_REPO:-$release_repo}}
 if [[ -z "$repository" && -n "${BASH_SOURCE[0]:-}" ]]; then
     repository=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" remote get-url origin 2>/dev/null || :)
 fi
@@ -50,4 +60,7 @@ fi
 if [[ -n "$release_revision" && "$(git -C "$checkout" config --local --get my-herdr-mod.release-repo || :)" = "$release_repo" &&
       "$(git -C "$checkout" rev-parse HEAD)" != "$release_revision" ]]; then
     /bin/bash "$checkout/deploy.sh" update --revision "$release_revision"
+fi
+if [[ "$enable_hooks" = 1 || "$enable_hooks" = true || "$enable_hooks" = yes ]]; then
+    /bin/bash "$checkout/deploy.sh" enable-hooks
 fi

@@ -4,6 +4,8 @@
     # GitHub release packaging fills this in with the publishing repository.
     $releaseRepo = ''
     $releaseRevision = ''
+    if (-not $releaseRepo -and $env:MY_HERDR_MOD_RELEASE_REPO) { $releaseRepo = $env:MY_HERDR_MOD_RELEASE_REPO }
+    if (-not $releaseRevision -and $env:MY_HERDR_MOD_RELEASE_REVISION) { $releaseRevision = $env:MY_HERDR_MOD_RELEASE_REVISION }
     $repository = if ($env:MY_HERDR_MOD_REPO) { $env:MY_HERDR_MOD_REPO } else { $releaseRepo }
     if (-not $repository -and $PSScriptRoot) {
         try { $repository = & git -C $PSScriptRoot remote get-url origin 2>$null } catch {}
@@ -61,6 +63,10 @@
             (& git -C $checkout rev-parse HEAD) -cne $releaseRevision) {
             & $hostPath -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $checkout 'deploy.ps1') update -Revision $releaseRevision
             if ($LASTEXITCODE -ne 0) { throw 'Could not deploy the published update.' }
+        }
+        if ($env:MY_HERDR_MOD_ENABLE_HOOKS -in @('1', 'true', 'yes')) {
+            & $hostPath -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $checkout 'deploy.ps1') enable-hooks
+            if ($LASTEXITCODE -ne 0) { throw 'Could not enable Tasks hooks.' }
         }
     } finally { $lock.Dispose() }
 }

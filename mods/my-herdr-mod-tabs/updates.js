@@ -16,6 +16,43 @@ function joinPath(base, ...parts) {
   return [base.replace(/[\\/]+$/, ""), ...parts].join(sep);
 }
 
+function encodePowerShell(command) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes = [];
+  for (let i = 0; i < command.length; i++) {
+    const code = command.charCodeAt(i);
+    bytes.push(code & 255, code >>> 8);
+  }
+  let encoded = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const word = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    encoded += alphabet[word >>> 18] + alphabet[(word >>> 12) & 63];
+    encoded += i + 1 < bytes.length ? alphabet[(word >>> 6) & 63] : "=";
+    encoded += i + 2 < bytes.length ? alphabet[word & 63] : "=";
+  }
+  return encoded;
+}
+
+async function readInstallPlan(localSource) {
+  if (!localSource?.checkout) return null;
+  const git = (...args) => exec("git", ["-C", localSource.checkout, ...args], { timeout: 15000 });
+  if (localSource.releaseRepo) {
+    const head = await git("rev-parse", "HEAD");
+    const revision = head.stdout?.trim() ?? "";
+    if (head.code || !REVISION.test(revision)) return null;
+    return {
+      checkout: localSource.checkout,
+      repository: localSource.releaseRepo,
+      releaseRepo: localSource.releaseRepo,
+      releaseRevision: revision,
+    };
+  }
+  const origin = await git("config", "--local", "--get", "remote.origin.url");
+  const repository = origin.code ? "" : origin.stdout.trim();
+  if (!repository) return null;
+  return { checkout: localSource.checkout, repository, releaseRepo: "", releaseRevision: "" };
+}
+
 function connectedMachines() {
   if (typeof machines !== "function") return [];
   const seen = new Set();
@@ -143,6 +180,8 @@ export class Updates {
   constructor() {
     this.offers = [];
     this.jobs = [];
+    this.installs = [];
+    this.installing = [];
     this.seenMachines = new Set();
     this.remoteTargets = new Map();
     this.checking = false;
@@ -159,6 +198,19 @@ export class Updates {
 
   get failed() {
     return this.offers.some(item => item.failed);
+  }
+
+  readDismissedInstalls() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("dismissedRemoteInstall") ?? "[]");
+      return new Set(Array.isArray(saved) ? saved.filter(item => typeof item === "string" && item) : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  dismissedInstall(machine) {
+    return this.readDismissedInstalls().has(machine);
   }
 
   readDeferred() {
@@ -199,7 +251,7 @@ export class Updates {
   check(cx) {
     if (this.checking || window()?.visible === false) return;
     const connected = connectedMachines();
-    const activeKeys = new Set([...this.jobs, ...this.offers].map(item => item.key));
+    const activeKeys = new Set([...this.jobs, ...this.offers, ...this.installing, ...this.installs].map(item => item.key));
     const candidates = [null, ...connected].filter(machine => !activeKeys.has(targetKey(machine)));
     if (!candidates.length) {
       for (const name of connected) this.seenMachines.add(name);
@@ -211,13 +263,26 @@ export class Updates {
         const releaseCache = new Map();
         const foundJobs = new Map();
         const foundOffers = new Map();
+        const foundInstalls = new Map();
+        let localSourcePromise;
+        const getLocalSource = () => (localSourcePromise ??= readSource(localTarget()));
+        let installPlanPromise;
+        const getInstallPlan = () => (installPlanPromise ??= getLocalSource().then(readInstallPlan));
         await Promise.all(candidates.map(async (machine) => {
           try {
             if (machine) this.seenMachines.add(machine);
             const target = await this.resolveTarget(machine);
             if (!target) return;
-            const source = await readSource(target);
-            if (!source) return;
+            const source = await (machine ? readSource(target) : getLocalSource());
+            if (!source) {
+              if (!machine) return;
+              const manifest = await readUpdateFile(target, "manifest");
+              if (manifest && typeof manifest === "object" && Object.keys(manifest).length > 0) return;
+              if (!this.dismissedInstall(machine) && await getInstallPlan()) {
+                foundInstalls.set(target.key, { ...target, failed: false, error: "" });
+              }
+              return;
+            }
             const { checkout } = source;
             const result = await readUpdateFile(target, "update-status");
             if (REVISION.test(result?.revision ?? "") && ["running", "failed"].includes(result.status)) {
@@ -269,6 +334,8 @@ export class Updates {
         this.jobs = merge(this.jobs, foundJobs);
         const jobKeys = new Set(this.jobs.map(job => job.key));
         this.offers = merge(this.offers, foundOffers).filter(offer => !jobKeys.has(offer.key));
+        const busyKeys = new Set([...this.jobs, ...this.offers, ...this.installing].map(item => item.key));
+        this.installs = merge(this.installs, foundInstalls).filter(item => !busyKeys.has(item.key));
       } finally {
         this.checking = false;
         next.notify();
@@ -285,14 +352,94 @@ export class Updates {
       }
     }
     const keptOffers = this.offers.filter(offer => !offer.machine || ready.has(offer.machine));
-    const dropped = keptOffers.length !== this.offers.length;
+    const keptInstalls = this.installs.filter(item => !item.machine || ready.has(item.machine));
+    const dropped = keptOffers.length !== this.offers.length || keptInstalls.length !== this.installs.length;
     if (dropped) {
       this.offers = keptOffers;
+      this.installs = keptInstalls;
       cx.notify();
     }
     if ([...ready].some(name => !this.seenMachines.has(name))) {
       this.check(cx);
     }
+  }
+
+  dismissInstall(cx) {
+    if (!this.installs.length) return;
+    const dismissed = this.readDismissedInstalls();
+    for (const item of this.installs) {
+      if (item.machine) dismissed.add(item.machine);
+    }
+    localStorage.setItem("dismissedRemoteInstall", JSON.stringify([...dismissed]));
+    this.installs = [];
+    cx.notify();
+  }
+
+  installRemote(cx) {
+    if (!this.installs.length || this.installing.length || this.jobs.length) return;
+    const pending = this.installs;
+    this.installs = [];
+    this.installing = pending;
+    cx.notify();
+    cx.spawn(async (next) => {
+      const plan = await readInstallPlan(await readSource(localTarget()));
+      if (!plan) {
+        this.installing = [];
+        this.installs = pending.map(item => ({ ...item, failed: true, error: "無法取得本機安裝來源" }));
+        next.notify();
+        return;
+      }
+      const quotePs = value => value.replaceAll("'", "''");
+      const lastLine = text => (text ?? "").split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? "";
+      await Promise.all(pending.map(async (item) => {
+        try {
+          let result;
+          if (item.platform === "windows") {
+            const script = await readTextFile(joinPath(plan.checkout, "install.ps1"));
+            if (!script) throw new Error("找不到 install.ps1");
+            const bootstrap = [
+              `$env:MY_HERDR_MOD_REPO = '${quotePs(plan.repository)}'`,
+              `$env:MY_HERDR_MOD_RELEASE_REPO = '${quotePs(plan.releaseRepo)}'`,
+              `$env:MY_HERDR_MOD_RELEASE_REVISION = '${quotePs(plan.releaseRevision)}'`,
+              "$env:MY_HERDR_MOD_ENABLE_HOOKS = '1'",
+              script,
+            ].join("\n");
+            result = await exec(
+              "powershell.exe",
+              ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encodePowerShell(bootstrap)],
+              { on: item.machine, timeout: 120000 },
+            );
+          } else {
+            const script = await readTextFile(joinPath(plan.checkout, "install.sh"));
+            if (!script) throw new Error("找不到 install.sh");
+            result = await exec(
+              "/bin/bash",
+              [
+                "-c",
+                'MY_HERDR_MOD_REPO=$1 MY_HERDR_MOD_RELEASE_REPO=$2 MY_HERDR_MOD_RELEASE_REVISION=$3 MY_HERDR_MOD_ENABLE_HOOKS=1 /bin/bash -c "$4" install.sh',
+                "remote-install",
+                plan.repository,
+                plan.releaseRepo,
+                plan.releaseRevision,
+                script,
+              ],
+              { on: item.machine, timeout: 120000 },
+            );
+          }
+          if (result.code !== 0) {
+            throw new Error(lastLine(result.stderr) || lastLine(result.stdout) || `安裝失敗 (exit ${result.code})`);
+          }
+          this.installing = this.installing.filter(entry => entry !== item);
+        } catch (err) {
+          this.installing = this.installing.filter(entry => entry !== item);
+          const message = err instanceof Error ? err.message : String(err);
+          if (!this.installs.some(entry => entry.key === item.key)) {
+            this.installs = [...this.installs, { ...item, failed: true, error: message }];
+          }
+        }
+      }));
+      next.notify();
+    });
   }
 
   later(cx) {
@@ -380,21 +527,42 @@ export class Updates {
   }
 
   render(theme) {
-    if (!this.offers.length && !this.jobs.length) return null;
-    const items = this.jobs.length ? this.jobs : this.offers;
-    const names = items.map(item => item.machine ?? "本機");
-    const suffix = items.length === 1 ? (items[0].machine ? `（${items[0].machine}）` : "") : `（${items.length} 台）`;
-    const label = this.jobs.length
-      ? `正在更新 My Herdr MOD${suffix}…`
-      : this.failed
-        ? `更新失敗${suffix}`
-        : `My Herdr MOD 有新版${suffix}`;
     const button = (id, text, onClick) => div().id(id).px(6).py(3).rounded(5).cursor_pointer()
       .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
-    return h_flex().id("my-herdr-mod-update").flex_none().items_center().gap(4).px(6).text_size(11).text_color(theme.foreground)
-      .child(div().tooltip(names.join("、")).child(label))
-      .when(!this.jobs.length && this.offers.length > 0, el => el
-        .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
-        .child(button("defer-update", "稍後", (_event, cx) => this.later(cx))));
+    const bar = (tooltip, label) => h_flex().id("my-herdr-mod-update").flex_none().items_center().gap(4).px(6).text_size(11).text_color(theme.foreground)
+      .child(div().tooltip(tooltip).child(label));
+    if (this.jobs.length || this.offers.length) {
+      const items = this.jobs.length ? this.jobs : this.offers;
+      const names = items.map(item => item.machine ?? "本機");
+      const suffix = items.length === 1 ? (items[0].machine ? `（${items[0].machine}）` : "") : `（${items.length} 台）`;
+      const label = this.jobs.length
+        ? `正在更新 My Herdr MOD${suffix}…`
+        : this.failed
+          ? `更新失敗${suffix}`
+          : `My Herdr MOD 有新版${suffix}`;
+      return bar(names.join("、"), label)
+        .when(!this.jobs.length && this.offers.length > 0, el => el
+          .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
+          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx))));
+    }
+    if (this.installing.length || this.installs.length) {
+      const items = this.installing.length ? this.installing : this.installs;
+      const names = items.map(item => item.machine ?? "遠端");
+      const failed = !this.installing.length && items.some(item => item.failed);
+      const suffix = items.length === 1 ? `（${names[0]}）` : `（${items.length} 台）`;
+      const label = this.installing.length
+        ? `正在安裝 My Herdr MOD${suffix}…`
+        : failed
+          ? `遠端安裝失敗${suffix}`
+          : `遠端未安裝 My Herdr MOD${suffix}`;
+      const tooltip = failed
+        ? items.filter(item => item.failed).map(item => `${item.machine}: ${item.error || "安裝失敗"}`).join("\n")
+        : `在 ${names.join("、")} 安裝 My Herdr MOD 並啟用 Tasks hooks`;
+      return bar(tooltip, label)
+        .when(!this.installing.length && this.installs.length > 0, el => el
+          .child(button("install-remote", failed ? "重試" : "安裝", (_event, cx) => this.installRemote(cx)))
+          .child(button("dismiss-remote-install", "略過", (_event, cx) => this.dismissInstall(cx))));
+    }
+    return null;
   }
 }
