@@ -56,6 +56,18 @@
                 -not [IO.Directory]::Exists((Join-Path $checkout '.git')) -or -not [IO.File]::Exists((Join-Path $checkout 'deploy.ps1'))) {
                 throw "Refusing to replace an existing directory: $checkout"
             }
+            $registeredRelease = $null
+            try { $registeredRelease = & git -C $checkout config --local --get my-herdr-mod.release-repo 2>$null } catch {}
+            if ($LASTEXITCODE -ne 0) { $registeredRelease = $null }
+            $changes = & git -C $checkout status --porcelain
+            if (-not $releaseRevision -and -not $registeredRelease -and -not $changes) {
+                $oldPrompt = $env:GIT_TERMINAL_PROMPT
+                try {
+                    $env:GIT_TERMINAL_PROMPT = '0'
+                    & git -C $checkout pull --ff-only
+                    if ($LASTEXITCODE -ne 0) { throw 'Could not update My Herdr MOD.' }
+                } finally { $env:GIT_TERMINAL_PROMPT = $oldPrompt }
+            }
         }
         & $hostPath -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $checkout 'deploy.ps1') install
         if ($LASTEXITCODE -ne 0) { throw 'Could not deploy My Herdr MOD.' }

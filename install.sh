@@ -54,6 +54,10 @@ else
         printf 'Refusing to replace an existing directory: %s\n' "$checkout" >&2
         exit 1
     fi
+    if [[ -z "$release_revision" && -z "$(git -C "$checkout" config --local --get my-herdr-mod.release-repo || :)" &&
+          -z "$(git -C "$checkout" status --porcelain)" ]]; then
+        GIT_TERMINAL_PROMPT=0 git -C "$checkout" pull --ff-only </dev/null
+    fi
 fi
 
 /bin/bash "$checkout/deploy.sh" install

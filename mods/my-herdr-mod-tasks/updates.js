@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { h_flex } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { appHome, exec, machines, readTextFile, window } from "herdr";
 
 export const UPDATE_INTERVAL = 30 * 60 * 1000;
@@ -279,7 +279,7 @@ export class Updates {
               const manifest = await readUpdateFile(target, "manifest");
               if (manifest && typeof manifest === "object" && Object.keys(manifest).length > 0) return;
               if (!this.dismissedInstall(machine) && await getInstallPlan()) {
-                foundInstalls.set(target.key, { ...target, failed: false, error: "" });
+                foundInstalls.set(target.key, { ...target, mode: "install", failed: false, error: "" });
               }
               return;
             }
@@ -310,14 +310,23 @@ export class Updates {
               }
             }
             const update = await findUpdate(source, target, releaseCache);
-            if (update && !this.deferred(target.key, update.revision)) {
-              foundOffers.set(target.key, {
-                ...target,
-                checkout: update.checkout,
-                revision: update.revision,
-                failed: false,
-                previousStarted: result?.revision === update.revision ? (result.started ?? 0) : 0,
-              });
+            if (update) {
+              if (!this.deferred(target.key, update.revision)) {
+                foundOffers.set(target.key, {
+                  ...target,
+                  checkout: update.checkout,
+                  revision: update.revision,
+                  failed: false,
+                  previousStarted: result?.revision === update.revision ? (result.started ?? 0) : 0,
+                });
+              }
+              return;
+            }
+            if (machine) {
+              const hooks = await readUpdateFile(target, "agent-hooks");
+              if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall(machine)) {
+                foundInstalls.set(target.key, { ...target, checkout, mode: "hooks", failed: false, error: "" });
+              }
             }
           } catch {
             // A check can be retried later if Git, the remote machine, or the network is unavailable.
@@ -364,28 +373,36 @@ export class Updates {
     }
   }
 
-  dismissInstall(cx) {
-    if (!this.installs.length) return;
+  dismissInstall(cx, machine = null) {
+    const targets = machine ? this.installs.filter(item => item.machine === machine) : this.installs;
+    if (!targets.length) return;
     const dismissed = this.readDismissedInstalls();
-    for (const item of this.installs) {
+    for (const item of targets) {
       if (item.machine) dismissed.add(item.machine);
     }
     localStorage.setItem("dismissedRemoteInstall", JSON.stringify([...dismissed]));
-    this.installs = [];
+    this.installs = machine ? this.installs.filter(item => item.machine !== machine) : [];
     cx.notify();
   }
 
-  installRemote(cx) {
-    if (!this.installs.length || this.installing.length || this.jobs.length) return;
-    const pending = this.installs;
-    this.installs = [];
-    this.installing = pending;
+  installRemote(cx, machine = null) {
+    if (this.jobs.length) return;
+    const pending = machine ? this.installs.filter(item => item.machine === machine) : this.installs;
+    if (!pending.length) return;
+    if (pending.some(item => this.installing.some(busy => busy.key === item.key))) return;
+    this.installs = machine ? this.installs.filter(item => item.machine !== machine) : [];
+    this.installing = [...this.installing, ...pending];
     cx.notify();
     cx.spawn(async (next) => {
-      const plan = await readInstallPlan(await readSource(localTarget()));
-      if (!plan) {
-        this.installing = [];
-        this.installs = pending.map(item => ({ ...item, failed: true, error: "無法取得本機安裝來源" }));
+      const needsInstallPlan = pending.some(item => item.mode !== "hooks");
+      const plan = needsInstallPlan ? await readInstallPlan(await readSource(localTarget())) : null;
+      if (needsInstallPlan && !plan) {
+        const pendingSet = new Set(pending);
+        this.installing = this.installing.filter(entry => !pendingSet.has(entry));
+        this.installs = [
+          ...this.installs,
+          ...pending.map(item => ({ ...item, failed: true, error: "無法取得本機安裝來源" })),
+        ];
         next.notify();
         return;
       }
@@ -394,7 +411,12 @@ export class Updates {
       await Promise.all(pending.map(async (item) => {
         try {
           let result;
-          if (item.platform === "windows") {
+          if (item.mode === "hooks") {
+            const [command, args] = item.platform === "windows"
+              ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(item.checkout, "deploy.ps1"), "enable-hooks", "-HerdrHome", item.home]]
+              : ["/bin/bash", [joinPath(item.checkout, "deploy.sh"), "--home", item.home, "enable-hooks"]];
+            result = await exec(command, args, { on: item.machine, timeout: 60000 });
+          } else if (item.platform === "windows") {
             const script = await readTextFile(joinPath(plan.checkout, "install.ps1"));
             if (!script) throw new Error("找不到 install.ps1");
             const bootstrap = [
@@ -505,6 +527,7 @@ export class Updates {
           const timedOut = Date.now() - job.since > JOB_TIMEOUT;
           if (isCompleted) {
             this.jobs = this.jobs.filter(item => item !== job);
+            if (job.machine) this.seenMachines.delete(job.machine);
           } else if (isFailed || timedOut) {
             this.jobs = this.jobs.filter(item => item !== job);
             if (!this.offers.some(item => item.key === job.key)) {
@@ -526,43 +549,81 @@ export class Updates {
     });
   }
 
-  render(theme) {
-    const button = (id, text, onClick) => div().id(id).px(6).py(3).rounded(5).cursor_pointer()
+  renderUpgradeBanner(theme) {
+    if (!this.jobs.length && !this.offers.length) return null;
+    const items = this.jobs.length ? this.jobs : this.offers;
+    const names = items.map(item => item.machine ?? "本機");
+    const label = this.jobs.length
+      ? "正在更新 My Herdr MOD…"
+      : this.failed
+        ? "更新失敗"
+        : "My Herdr MOD 有新版";
+    const button = (id, text, onClick) => div().id(id).px(8).py(3).rounded(5).bg(theme.chrome)
+      .text_size(11.5).text_color(theme.foreground).cursor_pointer()
       .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
-    const bar = (tooltip, label) => h_flex().id("my-herdr-mod-update").flex_none().items_center().gap(4).px(6).text_size(11).text_color(theme.foreground)
-      .child(div().tooltip(tooltip).child(label));
-    if (this.jobs.length || this.offers.length) {
-      const items = this.jobs.length ? this.jobs : this.offers;
-      const names = items.map(item => item.machine ?? "本機");
-      const suffix = items.length === 1 ? (items[0].machine ? `（${items[0].machine}）` : "") : `（${items.length} 台）`;
-      const label = this.jobs.length
-        ? `正在更新 My Herdr MOD${suffix}…`
-        : this.failed
-          ? `更新失敗${suffix}`
-          : `My Herdr MOD 有新版${suffix}`;
-      return bar(names.join("、"), label)
-        .when(!this.jobs.length && this.offers.length > 0, el => el
+    return v_flex()
+      .id("my-herdr-mod-update")
+      .flex_none()
+      .px(14)
+      .py(9)
+      .gap(6)
+      .bg(theme.raised)
+      .border_b(1)
+      .border_color(theme.border)
+      .child(h_flex().items_center().justify_between().gap(8)
+        .child(div().text_size(12).font_medium().text_color(theme.foreground).child(label))
+        .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).tooltip(names.join("、")).child(names.join("、"))))
+      .when(!this.jobs.length && this.offers.length > 0, el => el
+        .child(h_flex().gap(6)
           .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
-          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx))));
-    }
-    if (this.installing.length || this.installs.length) {
-      const items = this.installing.length ? this.installing : this.installs;
-      const names = items.map(item => item.machine ?? "遠端");
-      const failed = !this.installing.length && items.some(item => item.failed);
-      const suffix = items.length === 1 ? `（${names[0]}）` : `（${items.length} 台）`;
-      const label = this.installing.length
-        ? `正在安裝 My Herdr MOD${suffix}…`
-        : failed
-          ? `遠端安裝失敗${suffix}`
-          : `遠端未安裝 My Herdr MOD${suffix}`;
-      const tooltip = failed
-        ? items.filter(item => item.failed).map(item => `${item.machine}: ${item.error || "安裝失敗"}`).join("\n")
-        : `在 ${names.join("、")} 安裝 My Herdr MOD 並啟用 Tasks hooks`;
-      return bar(tooltip, label)
-        .when(!this.installing.length && this.installs.length > 0, el => el
-          .child(button("install-remote", failed ? "重試" : "安裝", (_event, cx) => this.installRemote(cx)))
-          .child(button("dismiss-remote-install", "略過", (_event, cx) => this.dismissInstall(cx))));
-    }
-    return null;
+          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx)))));
+  }
+
+  renderInstallHint(theme, preferredMachine = null) {
+    const all = [
+      ...this.installing.map(item => ({ ...item, busy: true })),
+      ...this.installs.map(item => ({ ...item, busy: false })),
+    ];
+    if (!all.length) return null;
+    const matched = preferredMachine ? all.filter(item => item.machine === preferredMachine) : [];
+    const entries = matched.length ? matched : all;
+    const button = (id, text, onClick) => div().id(id).px(8).py(4).rounded(5).bg(theme.chrome)
+      .text_size(11.5).text_color(theme.foreground).cursor_pointer()
+      .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
+    return v_flex().gap(8).children(entries.map((entry) => {
+      const name = entry.machine ?? "遠端";
+      const title = entry.busy
+        ? entry.mode === "hooks" ? `正在於 ${name} 啟用 Tasks hooks…` : `正在於 ${name} 安裝 My Herdr MOD…`
+        : entry.failed
+          ? entry.mode === "hooks" ? `${name} 啟用 hooks 失敗` : `${name} 安裝失敗`
+          : entry.mode === "hooks" ? `${name} 尚未啟用 Tasks hooks` : `${name} 尚未安裝 My Herdr MOD`;
+      const description = entry.failed
+        ? entry.error || "安裝失敗"
+        : entry.mode === "hooks"
+          ? `啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`
+          : `安裝並啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`;
+      return v_flex()
+        .id(`remote-install-${name}`)
+        .p(10)
+        .gap(6)
+        .rounded(8)
+        .bg(theme.raised)
+        .border(1)
+        .border_color(theme.border)
+        .child(div().text_size(12.5).font_medium().text_color(theme.foreground).child(title))
+        .child(div().text_size(12).text_color(theme.muted).child(description))
+        .when(!entry.busy, el => el
+          .child(h_flex().gap(6).pt(2)
+            .child(button(
+              `install-remote-${name}`,
+              entry.failed ? "重試" : entry.mode === "hooks" ? "啟用 hooks" : "安裝並啟用 hooks",
+              (_event, cx) => this.installRemote(cx, entry.machine),
+            ))
+            .child(button(
+              `dismiss-remote-install-${name}`,
+              "略過",
+              (_event, cx) => this.dismissInstall(cx, entry.machine),
+            ))));
+    }));
   }
 }

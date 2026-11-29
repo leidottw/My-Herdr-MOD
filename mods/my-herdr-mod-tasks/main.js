@@ -1,6 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, appHome, checking, exec, focused, hc, layout, readTextFile, terminals, theme, window } from "herdr";
+import { UPDATE_INTERVAL, Updates } from "./updates.js";
 
 const GROUPS = [
   ["in_progress", "進行中", "◐", "working"],
@@ -115,7 +116,13 @@ export default class Tasks extends View {
     this.result = null;
     this.refreshing = null;
     this.requests = new Map();
+    this.updates = new Updates();
     cx.timer.every(4000, (next) => this.refresh(next));
+    if (!checking()) {
+      this.updates.check(cx);
+      cx.timer.every(UPDATE_INTERVAL, (next) => this.updates.check(next));
+      cx.timer.every(2000, (next) => { this.updates.progress(next); this.updates.syncMachines(next); });
+    }
   }
 
   refresh(cx, target = selectedAgent()) {
@@ -197,9 +204,12 @@ export default class Tasks extends View {
       .when(Boolean(target), el => el.child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(target.name))
         .child(div().max_w(140).truncate().text_size(11).text_color(t.muted).tooltip(target.address).child(target.address))));
+    const upgradeBanner = this.updates.renderUpgradeBanner(t);
+    const installHint = this.updates.renderInstallHint(t, target?.machine ?? null);
     const body = v_flex().id("tasks-scroll").flex_1().min_h(0).px(14).py(10).gap(12).overflow_y_scrollbar();
     if (!items?.length) {
       body.child(div().text_size(12).text_color(t.muted).child(empty));
+      if (installHint) body.child(installHint);
       if (target && (result || !target.app || published)) {
         const state = this.requests.get(JSON.stringify([target.address, target.pid]));
         const sending = state === "sending";
@@ -215,6 +225,7 @@ export default class Tasks extends View {
           .when(Boolean(message), el => el.child(div().text_size(12).text_color(t.muted).child(message)));
       }
     } else {
+      if (installHint) body.child(installHint);
       for (const [status, label, icon, color] of GROUPS) {
         const group = items.filter(task => task.status === status);
         if (!group.length) continue;
@@ -225,6 +236,9 @@ export default class Tasks extends View {
             .child(div().min_w(0).flex_1().text_color(status === "completed" ? t.muted : t.foreground).child(task.title)))));
       }
     }
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13).child(header).child(body);
+    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+      .when(Boolean(upgradeBanner), el => el.child(upgradeBanner))
+      .child(header)
+      .child(body);
   }
 }

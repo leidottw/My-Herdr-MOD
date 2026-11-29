@@ -106,6 +106,57 @@ complete_agent_hook_changes() {
     rm -f -- "$pending"
 }
 
+agent_shell_path=''
+agent_shell_path_loaded=no
+
+load_user_shell_path() {
+    [[ "$agent_shell_path_loaded" = no ]] || return 0
+    agent_shell_path_loaded=yes
+    local shell=${SHELL:-} base out='' run_prefix=()
+    [[ -n "$shell" && -x "$shell" ]] || return 0
+    if command -v timeout >/dev/null 2>&1; then run_prefix=(timeout 3); fi
+    base=${shell##*/}
+    case "$base" in
+        fish)
+            out=$("${run_prefix[@]}" "$shell" -lc 'printf "__HERDR_PATH__%s__HERDR_PATH__" (string join : $PATH)' </dev/null 2>/dev/null || :)
+            ;;
+        zsh|bash|sh)
+            out=$("${run_prefix[@]}" "$shell" -lic 'printf "__HERDR_PATH__%s__HERDR_PATH__" "$PATH"' </dev/null 2>/dev/null || :)
+            if [[ "$out" != *__HERDR_PATH__*__HERDR_PATH__* ]]; then
+                out=$("${run_prefix[@]}" "$shell" -lc 'printf "__HERDR_PATH__%s__HERDR_PATH__" "$PATH"' </dev/null 2>/dev/null || :)
+            fi
+            ;;
+        *) return 0 ;;
+    esac
+    if [[ "$out" = *__HERDR_PATH__*__HERDR_PATH__* ]]; then
+        out=${out#*__HERDR_PATH__}
+        agent_shell_path=${out%%__HERDR_PATH__*}
+    fi
+}
+
+agent_cli_available() {
+    local app=$1 candidate
+    command -v "$app" >/dev/null 2>&1 && return 0
+    for candidate in \
+        "$HOME/.local/bin/$app" \
+        "$HOME/bin/$app" \
+        "$HOME/.bun/bin/$app" \
+        "$HOME/.gemini/antigravity-cli/bin/$app" \
+        "$HOME/.npm-global/bin/$app" \
+        "$HOME/.volta/bin/$app" \
+        "$HOME/.asdf/shims/$app" \
+        "$HOME/.local/share/mise/shims/$app" \
+        "$HOME/.nvm/versions/node"/*/bin/"$app" \
+        "$HOME/.fnm/node-versions"/*/installation/bin/"$app"; do
+        if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+            return 0
+        fi
+    done
+    load_user_shell_path
+    [[ -n "$agent_shell_path" ]] && PATH="$agent_shell_path" command -v "$app" >/dev/null 2>&1 && return 0
+    return 1
+}
+
 configure_agent_hooks() {
     local target=$1 state=$2 enable=$3 mode=${4:-apply} registry before after='{}' app path script rules
     registry=$state/agent-hooks.json
@@ -116,7 +167,7 @@ configure_agent_hooks() {
         for app in codex claude agy; do
             path=$("$jq_bin" -r --arg app "$app" '.[$app].path // ""' <<< "$before")
             if [[ -z "$path" ]]; then
-                command -v "$app" >/dev/null || continue
+                agent_cli_available "$app" || continue
                 case "$app" in
                     codex) path=${CODEX_HOME:-"$HOME/.codex"}/hooks.json ;;
                     claude) path=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}/settings.json ;;

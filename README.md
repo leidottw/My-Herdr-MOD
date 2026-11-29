@@ -32,7 +32,7 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 `install` 完成後會切到 `my-herdr-mod`。Herdr 關著時，安裝器會記住這個選擇，下次開啟時套用。在只裝 Herdr Core 的主機上，安裝器會部署檔案。暫時停用時可用 `Ctrl+Shift+L` 選另一個版面。若卸載時正使用本專案的版面，安裝器會先切回 `main`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
 
-使用 `my-herdr-mod` 版面時，Herdr 會在載入版面、遠端主機連線就緒以及每 30 分鐘檢查版本，範圍包含執行 Herdr Desktop 的本機與已連線的遠端 `herdr-core` 主機。一行安裝會檢查 GitHub 最新正式 Release，從 Git checkout 安裝則會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」；若已連線的遠端 `herdr-core` 主機尚未安裝本專案，分頁列也會顯示「安裝」和「略過」，按「安裝」即可由 Desktop 直接於遠端完成首次安裝並啟用 Tasks hooks。按「更新」會在對應電腦上於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
+使用 `my-herdr-mod` 版面時，Herdr 會在載入版面、遠端主機連線就緒以及每 30 分鐘檢查版本，範圍包含執行 Herdr Desktop 的本機與已連線的遠端 `herdr-core` 主機。一行安裝會檢查 GitHub 最新正式 Release，從 Git checkout 安裝則會檢查該 checkout 追蹤的分支。發現新版時，**Tasks 側欄上方**會固定顯示升級提示與「更新」、「稍後」按鈕；若已連線的遠端 `herdr-core` 主機尚未安裝本專案或尚未啟用 hooks，**Tasks 側欄內**會顯示安裝／啟用提示卡片與按鈕，按「安裝並啟用 hooks」或「啟用 hooks」即可由 Desktop 直接於遠端完成設定。按「更新」會在對應電腦上於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
 
 手動更新時，一行安裝的使用者可以重新執行最新 Release 的安裝指令。自行 clone 的使用者可以執行 `update`，安裝器會執行 `git pull --ff-only` 再套用檔案。若直接解壓縮安裝，更新時下載新封存檔並執行 `sync`。
 
@@ -48,7 +48,7 @@ Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 
 
 安裝或同步後，在執行 agent 的電腦上啟用 hook。Windows 執行 `.\deploy.ps1 enable-hooks`。macOS 或 Ubuntu 執行 `bash deploy.sh enable-hooks`。安裝器會為 PATH 中的 Codex、Claude Code 和 Antigravity CLI（`agy`）加入 hook，保留各工具原有的設定。重新開啟或恢復 agent 工作階段後，hook 會在有 `HC_TERMINAL_ID` 的終端生效。Codex 首次需透過 `/hooks` 信任新增的兩個 hook。
 
-如果 agent 都跑在只裝 `herdr-core` 的遠端主機（例如 Ubuntu），只要在連上 Herdr Desktop 時點選上方分頁列提示的「安裝」即可一次完成遠端部署與啟用 hooks；若想從命令列一次完成安裝與啟用 hooks，也可在安裝時加上 `MY_HERDR_MOD_ENABLE_HOOKS=1`（或對 `install.sh` 傳入 `--enable-hooks`，或依序執行 `bash deploy.sh install` 與 `bash deploy.sh enable-hooks`）。遠端主機上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料；之後版本更新也會由 Herdr Desktop 一併提示並觸發遠端升級。
+如果 agent 都跑在只裝 `herdr-core` 的遠端主機（例如 Ubuntu），只要在連上 Herdr Desktop 時點選 **Tasks 側欄內** 顯示的「安裝並啟用 hooks」（或「啟用 hooks」）即可一次完成遠端部署與啟用 hooks；若想從命令列一次完成安裝與啟用 hooks，也可在安裝時加上 `MY_HERDR_MOD_ENABLE_HOOKS=1`（或對 `install.sh` 傳入 `--enable-hooks`，或依序執行 `bash deploy.sh install` 與 `bash deploy.sh enable-hooks`）。遠端主機上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料；之後版本更新也會由 Herdr Desktop 在 Tasks 側欄上方提示並觸發遠端升級。
 
 從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會遷移版面檔、mod 目錄和已登錄的 hooks。若原本正在用舊版面，會自動切到 `my-herdr-mod`。遷移後 Codex 會要求重新信任新定義。
 
