@@ -61,7 +61,7 @@
               },
               "min": 90,
               "content": {
-                "mod": "leidottw-agents"
+                "mod": "my-herdr-mod-agents"
               }
             }
           ]
@@ -94,7 +94,7 @@
           },
           "window_drag": true,
           "content": {
-            "mod": "leidottw-tabs"
+            "mod": "my-herdr-mod-tabs"
           }
         },
         {
@@ -165,7 +165,7 @@
                       "id": "tasks",
                       "type": "block",
                       "content": {
-                        "mod": "leidottw-tasks"
+                        "mod": "my-herdr-mod-tasks"
                       }
                     }
                   ]

@@ -95,7 +95,7 @@ async function runTaskReader(target, context, readScript) {
   const options = { on: target.machine, timeout: 5500 };
   const powershell = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned"];
   if (!target.machine && window()?.platform === "windows") {
-    const code = encodePowerShell(`& '${(appHome() + "/mods/leidottw-tasks/read-tasks.ps1").replaceAll("'", "''")}' -Context '${context.replaceAll("'", "''")}'`);
+    const code = encodePowerShell(`& '${(appHome() + "/mods/my-herdr-mod-tasks/read-tasks.ps1").replaceAll("'", "''")}' -Context '${context.replaceAll("'", "''")}'`);
     return exec("powershell.exe", [...powershell, "-EncodedCommand", code], options);
   }
   const args = ["-c", await readScript("read-tasks.sh"), "read-tasks", context];
@@ -130,7 +130,7 @@ export default class Tasks extends View {
       try {
         this.scripts ??= {};
         const readScript = async (name) => {
-          const code = this.scripts[name] ??= await readTextFile(appHome() + "/mods/leidottw-tasks/" + name);
+          const code = this.scripts[name] ??= await readTextFile(appHome() + "/mods/my-herdr-mod-tasks/" + name);
           if (!code) throw new Error("Task reader missing");
           return code;
         };

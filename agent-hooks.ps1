@@ -1,6 +1,6 @@
 # Manage only this project's entries in the agents' JSON settings.
 
-$agyGroup = 'leidottw-herdr-tasks'
+$agyGroup = 'my-herdr-mod-tasks'
 $utf8 = [Text.UTF8Encoding]::new($false)
 
 function ConvertTo-ConfigValue($Value) {
@@ -31,7 +31,7 @@ function Read-ConfigObject([string] $Path) {
 function Write-ConfigObject([string] $Path, $Value) {
     $parent = Split-Path -Parent $Path
     $null = [IO.Directory]::CreateDirectory($parent)
-    $temporary = Join-Path $parent ('.leidottw-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+    $temporary = Join-Path $parent ('.my-herdr-mod-' + [Guid]::NewGuid().ToString('N') + '.tmp')
     try {
         [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $Value -Depth 100) + "`n", $utf8)
         if ([IO.File]::Exists($Path)) {
@@ -97,6 +97,13 @@ function Get-AgentHookRules([string] $Agent, [string] $Script) {
 function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Before, $After) {
     if ($Agent -eq 'agy') {
         $present = $Settings[$agyGroup]
+        $former = @("$legacyPrefix-herdr-tasks", "herdr-$previousPrefix-tasks")
+        $oldGroups = @($former | Where-Object { $null -ne $Settings[$_] })
+        $managed = @($oldGroups | Where-Object { Test-ConfigEqual $Settings[$_] $Before })
+        if ($null -ne $Before -and $null -eq $present -and $oldGroups.Count -and -not $managed.Count) {
+            throw "The previous agy hook group has local changes in $Path"
+        }
+        foreach ($group in $managed) { $Settings.Remove($group) }
         if ($null -ne $present -and -not (Test-ConfigEqual $present $Before) -and -not (Test-ConfigEqual $present $After)) {
             throw "Hook group $agyGroup has local changes in $Path"
         }
@@ -124,13 +131,13 @@ function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Bef
     if (-not $hooks.Count) { $Settings.Remove('hooks') }
 }
 
-function Set-AgentHooks([string] $HerdrHome, [string] $State, [bool] $Enable) {
+function Set-AgentHooks([string] $HerdrHome, [string] $State, [bool] $Enable, [bool] $CheckOnly = $false) {
     $registry = Join-Path $State 'agent-hooks.json'
     $before = Read-ConfigObject $registry
     $after = [ordered]@{}
     if ($Enable) {
-        $script = Join-Path $HerdrHome 'mods/leidottw-tasks/sync-tasks.ps1'
-        if (-not [IO.File]::Exists($script)) { throw 'Run install or sync before enabling agent hooks.' }
+        $script = Join-Path $HerdrHome "mods/$layout-tasks/sync-tasks.ps1"
+        if (-not $CheckOnly -and -not [IO.File]::Exists($script)) { throw 'Run install or sync before enabling agent hooks.' }
         $codex = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
         $claude = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }
         $paths = [ordered]@{
@@ -150,6 +157,7 @@ function Set-AgentHooks([string] $HerdrHome, [string] $State, [bool] $Enable) {
     if (-not $before.Count -and -not $after.Count) { return }
 
     $changes = Get-AgentHookChanges $before $after
+    if ($CheckOnly) { return }
     if ($changes.Count) {
         # Store only rule changes. Recovery re-reads the settings and preserves
         # unrelated edits made since the first attempt.

@@ -1,6 +1,6 @@
-# Herdr Personal Mods
+# My Herdr MOD
 
-`leidottw-workspace` 是一套可另外啟用的 Herdr Desktop 版面。它包含顯示 HC 終端 ID 的 Agents 清單、有 Tasks 按鈕的分頁列，以及 Codex、Claude Code 和 `agy` 的 Tasks 面板。
+My Herdr MOD 為 Herdr Desktop 提供 `my-herdr-mod` 版面。這套版面包含顯示 HC 終端 ID 的 Agents 清單、有 Tasks 按鈕的分頁列，以及 Codex、Claude Code 和 `agy` 的 Tasks 面板。
 
 ## 安裝
 
@@ -18,13 +18,13 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 在 macOS 或 Ubuntu 可以先以 `jq --version` 確認環境。需要安裝時，macOS 可使用 `brew install jq`，Ubuntu 可使用 `sudo apt install jq`。
 
-安裝後，在 Herdr 用 `Ctrl+Shift+L` 切到 `leidottw-workspace`，或從終端執行 `herdr-app do layout.switch --name leidottw-workspace`。暫時停用時，切回你原本使用的版面即可。要拔除檔案，先切回原版面，再執行 `uninstall`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
+`install` 完成後會切到 `my-herdr-mod`。Herdr 關著時，安裝器會記住這個選擇，下次開啟時套用。在只裝 Herdr Core 的主機上，安裝器會部署檔案。暫時停用時可用 `Ctrl+Shift+L` 選另一個版面。若卸載時正使用本專案的版面，安裝器會先切回 `main`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
 
 `update` 會先執行 `git pull --ff-only`，成功後用更新後的安裝器套用檔案。也可以自己執行 `git pull --ff-only`，再用 `sync` 套用。這兩種方式都適用於已安裝的版面。
 
 ## 設定與資料
 
-部署範圍是 `layouts/leidottw-workspace.json` 和 `mods/leidottw-{agents,tabs,tasks}/`，可以與各台電腦的既有版面和設定並存。安裝器在 `.leidottw-herdr-mods/` 記錄所管理的檔案。遇到同名檔案或部署後手動修改的檔案會停止並列出路徑。可以先把想保留的修改複製到 checkout，再處理部署位置的差異。
+部署範圍是 `layouts/my-herdr-mod.json` 和 `mods/my-herdr-mod-{agents,tabs,tasks}/`，可以與各台電腦的既有版面和設定並存。安裝器在 `.my-herdr-mod/` 記錄所管理的檔案。遇到同名檔案或部署後手動修改的檔案會停止並列出路徑。可以先把想保留的修改複製到 checkout，再處理部署位置的差異。
 
 預設從 `HERDR_APP_HOME`、`XDG_CONFIG_HOME/herdr-app`、使用者家目錄的 `.config/herdr-app` 依序選擇設定位置。若有多套 Herdr 設定，可以執行 `bash deploy.sh --home ~/test-herdr install` 或 `.\deploy.ps1 install -HerdrHome ~/test-herdr` 指定目標。 [Herdr 官方設定路徑說明](https://github.com/herdrdev/herdr-app/blob/master/docs/security.md)
 
@@ -36,7 +36,7 @@ Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 
 
 如果 agent 都跑在 Ubuntu，只要用該帳號在 Ubuntu 執行一次 `bash deploy.sh install` 和 `bash deploy.sh enable-hooks`。Ubuntu 上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料。
 
-從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會移除本專案舊版部署的 Python 腳本，並遷移已登錄的 hook。遷移後 Codex 會要求重新信任新定義。
+從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會遷移版面檔、mod 目錄和已登錄的 hooks。若原本正在用舊版面，會自動切到 `my-herdr-mod`。遷移後 Codex 會要求重新信任新定義。
 
 任務維護的指示會放進啟動時的背景上下文，Tasks 面板關閉時也能同步。Codex 和 Claude Code 使用原生任務清單。`agy` 會在當次會話的 artifacts 目錄維護 `herdr-tasks.json`。hook 會把清單寫到與會話對應的 Herdr 終端標籤。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks) · [Antigravity CLI Hooks](https://antigravity.google/docs/hooks?tab=cli)
 

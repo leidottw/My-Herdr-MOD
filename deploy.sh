@@ -1,12 +1,21 @@
 #!/bin/bash
-# Install the personal Herdr workspace on macOS or Linux.
+# Install My Herdr MOD on macOS or Linux.
 set -euo pipefail
 shopt -s dotglob nullglob
 export LC_ALL=C
 
 repo=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-layout=leidottw-workspace
-entries=(mods/leidottw-agents mods/leidottw-tabs mods/leidottw-tasks "layouts/$layout.json")
+layout=my-herdr-mod
+state_name=.$layout
+previous_prefix=task-workspace
+previous_state_name=.herdr-$previous_prefix
+legacy_prefix=leidottw
+legacy_layout=$legacy_prefix-workspace
+legacy_state_name=.$legacy_prefix-herdr-mods
+current_entries=("mods/$layout-agents" "mods/$layout-tabs" "mods/$layout-tasks" "layouts/$layout.json")
+previous_entries=("mods/$previous_prefix-agents" "mods/$previous_prefix-tabs" "mods/$previous_prefix-tasks" "layouts/$previous_prefix.json")
+legacy_entries=("mods/$legacy_prefix-agents" "mods/$legacy_prefix-tabs" "mods/$legacy_prefix-tasks" "layouts/$legacy_layout.json")
+entries=("${current_entries[@]}")
 metadata=(gpui-kit.d.ts jsconfig.json)
 
 fail() { printf 'Herdr workspace: %s\n' "$*" >&2; exit 1; }
@@ -72,8 +81,9 @@ fingerprint() {
 
 validate_manifest() {
     "$jq_bin" -e --args '$ARGS.positional as $entries | . == {} or
-        (type == "object" and keys == ($entries | sort) and all(.[]; type == "string" and test("^[0-9a-f]{64}$")))' \
-        "${entries[@]}" <<< "$1" >/dev/null || fail 'Invalid deployment manifest.'
+        (type == "object" and (keys == ($entries[:4] | sort) or keys == ($entries[4:8] | sort) or keys == ($entries[8:] | sort)) and
+         all(.[]; type == "string" and test("^[0-9a-f]{64}$")))' \
+        "${current_entries[@]}" "${previous_entries[@]}" "${legacy_entries[@]}" <<< "$1" >/dev/null || fail 'Invalid deployment manifest.'
 }
 
 manifest_value() { "$jq_bin" -r --arg entry "$2" '.[$entry] // ""' <<< "$1"; }
@@ -84,7 +94,7 @@ same_manifest() {
 
 source_manifest() {
     local result='{}' entry source expected kind digest
-    for entry in "${entries[@]}"; do
+    for entry in "${current_entries[@]}"; do
         source=$repo/$entry
         if [[ "$entry" = mods/* ]]; then expected=directory; else expected=file; fi
         kind=$(path_kind "$source") || return 1
@@ -150,7 +160,7 @@ recover_on_exit() {
 }
 
 apply_deployment() {
-    local before=$1 after=$2 i entry old new source staged file destination current
+    local before=$1 after=$2 i entry old new source staged file destination current metadata_entry candidate prefix
     if same_manifest "$before" "$after"; then return; fi
     ensure_directory "$state/staging"
     write_config "$state/staging/plan.json" \
@@ -163,10 +173,17 @@ apply_deployment() {
         source=$repo/$entry
         staged=$state/staging/new-$i
         cp -Rp -- "$source" "$staged"
-        if [[ -n "$old" && "$entry" = mods/* ]]; then
+        metadata_entry=$entry
+        if [[ -z "$old" && "$entry" = "mods/$layout-"* ]]; then
+            for prefix in "$previous_prefix" "$legacy_prefix"; do
+                candidate=mods/$prefix-${entry#mods/"$layout"-}
+                if [[ -n $(manifest_value "$before" "$candidate") ]]; then metadata_entry=$candidate; break; fi
+            done
+        fi
+        if [[ "$entry" = mods/* && -n $(manifest_value "$before" "$metadata_entry") ]]; then
             for file in "${metadata[@]}"; do
-                if [[ -f "$target/$entry/$file" && ! -L "$target/$entry/$file" ]]; then
-                    cp -p -- "$target/$entry/$file" "$staged/$file"
+                if [[ -f "$target/$metadata_entry/$file" && ! -L "$target/$metadata_entry/$file" ]]; then
+                    cp -p -- "$target/$metadata_entry/$file" "$staged/$file"
                 fi
             done
         fi
@@ -190,27 +207,106 @@ apply_deployment() {
     recover_deployment
 }
 
+migrate_presentation() {
+    local old_prefix=$1 old_layout=$2
+    local saved=$target/layouts/.state/$old_layout.json renamed=$target/layouts/.state/$layout.json
+    local contents part source destination
+    if [[ -f "$saved" && ! -L "$saved" && ! -e "$renamed" && ! -L "$renamed" ]]; then
+        if contents=$("$jq_bin" -ce --arg old "$old_prefix" --arg new "$layout" '
+            objects | walk(if type == "object" and (.mod == ($old + "-agents") or
+              .mod == ($old + "-tabs") or .mod == ($old + "-tasks"))
+              then .mod |= ($new + ltrimstr($old)) else . end)' "$saved"); then
+            write_config "$renamed" "$contents"
+        fi
+    fi
+    for part in agents tabs tasks; do
+        source=$target/data/$old_prefix-$part
+        destination=$target/data/$layout-$part
+        if [[ -d "$source" && ! -L "$source" && ! -e "$destination" && ! -L "$destination" ]]; then
+            cp -Rp -- "$source" "$destination"
+        fi
+    done
+}
+
+saved_layout() {
+    if [[ -f "$target/shared.json" ]]; then
+        "$jq_bin" -r '.layout | strings' "$target/shared.json" 2>/dev/null || :
+    fi
+}
+
+select_layout() {
+    local name=$1 app reply attempt shared_file=$target/shared.json settings
+    app=$(command -v herdr-app || :)
+    if [[ -z "$app" && -x "$HOME/.local/bin/herdr-app" ]]; then app=$HOME/.local/bin/herdr-app; fi
+    if [[ -z "$app" && -x /Applications/Herdr.app/Contents/MacOS/Herdr ]]; then app=/Applications/Herdr.app/Contents/MacOS/Herdr; fi
+    if [[ -z "$app" ]]; then
+        [[ ! -e "$shared_file" && ! -L "$shared_file" ]] || fail 'Cannot select a layout: herdr-app was not found.'
+        return 0
+    fi
+
+    for attempt in 1 2 3; do
+        if reply=$(HERDR_APP_HOME="$target" "$app" do layout.switch --name "$name" 2>&1); then
+            printf 'Selected the %s layout.\n' "$name"
+            return
+        fi
+        case "$reply" in
+            *'no Herdr window at'*'(os error 2)'*|*'no Herdr window at'*'(os error 61)'*|*'no Herdr window at'*'(os error 111)'*)
+                # An absent or stale socket means the next window reads the saved selection.
+                path_kind "$shared_file" >/dev/null
+                settings=$(config_object "$shared_file") || fail "Cannot read $shared_file"
+                settings=$("$jq_bin" -c --arg layout "$name" '.layout = $layout' <<< "$settings")
+                write_config "$shared_file" "$settings"
+                printf 'Herdr will open with the %s layout.\n' "$name"
+                return
+                ;;
+        esac
+        if [[ "$attempt" != 3 ]]; then sleep 0.25; fi
+    done
+    fail "Could not select the $name layout: $reply"
+}
+
+take_lock() {
+    if command -v flock >/dev/null; then flock -n "$1"
+    else lockf -t 0 "$1"
+    fi || fail 'Another My Herdr MOD operation is running. Retry after it finishes.'
+}
+
 deploy() (
-    local operation=$1 manifest desired kind lock
+    local operation=$1 manifest desired kind lock active='' migrating=no
     if [[ "$operation" = status || "$operation" = uninstall || "$operation" = disable-hooks ]]; then
-        if [[ ! -e "$target/.leidottw-herdr-mods" && ! -L "$target/.leidottw-herdr-mods" ]]; then
+        if [[ ! -e "$target/$state_name" && ! -L "$target/$state_name" &&
+              ! -e "$target/$previous_state_name" && ! -L "$target/$previous_state_name" &&
+              ! -e "$target/$legacy_state_name" && ! -L "$target/$legacy_state_name" ]]; then
             printf 'The workspace is not installed by this project.\n'; return
         fi
     fi
     mkdir -p -- "$target"
     target=$(cd -P -- "$target" && pwd)
     [[ "$target" != "$repo" ]] || fail 'Use a Herdr app home separate from this Git checkout.'
-    state=$target/.leidottw-herdr-mods
+    state=$target/$state_name
+    kind=$(path_kind "$state")
+    if [[ -z "$kind" ]]; then
+        kind=$(path_kind "$target/$previous_state_name")
+        if [[ -n "$kind" ]]; then
+            state=$target/$previous_state_name
+            entries=("${previous_entries[@]}" "${current_entries[@]}")
+            migrating=yes
+        else
+            kind=$(path_kind "$target/$legacy_state_name")
+        fi
+        if [[ "$migrating" = no && -n "$kind" ]]; then
+            state=$target/$legacy_state_name
+            # Keep the original indices for interrupted upgrades from either older layout.
+            entries=("${legacy_entries[@]}" "${previous_entries[@]}" "${current_entries[@]}")
+            migrating=yes
+        fi
+    fi
     ensure_directory "$state"
     lock=$state/lock
     kind=$(path_kind "$lock")
     [[ -z "$kind" || "$kind" = file ]] || fail "Invalid lock file: $lock"
     exec 9>>"$lock"
-    if command -v flock >/dev/null; then
-        flock -n 9 || fail 'Could not lock the Herdr deployment. Retry after the other command finishes.'
-    else
-        lockf -t 0 9 || fail 'Could not lock the Herdr deployment. Retry after the other command finishes.'
-    fi
+    take_lock 9
 
     kind=$(path_kind "$state/staging")
     if [[ "$kind" = directory ]]; then rm -rf -- "$state/staging"; fi
@@ -225,7 +321,14 @@ deploy() (
     case "$operation" in
         enable-hooks) configure_agent_hooks "$target" "$state" yes; return ;;
         disable-hooks) configure_agent_hooks "$target" "$state" no; return ;;
-        uninstall) configure_agent_hooks "$target" "$state" no; desired='{}' ;;
+        uninstall)
+            active=$(saved_layout)
+            if [[ "$active" = "$layout" || "$active" = "$previous_prefix" || "$active" = "$legacy_layout" ]]; then
+                select_layout main
+            fi
+            configure_agent_hooks "$target" "$state" no
+            desired='{}'
+            ;;
         status)
             if [[ "$manifest" = '{}' ]]; then printf 'The workspace is not installed.\n'
             elif same_manifest "$manifest" "$(source_manifest)"; then printf 'The installed workspace matches this checkout.\n'
@@ -240,12 +343,28 @@ deploy() (
             ;;
         install) desired=$(source_manifest) ;;
     esac
+    if [[ "$migrating" = yes && "$operation" != uninstall && -f "$state/agent-hooks.json" ]]; then
+        configure_agent_hooks "$target" "$state" yes check
+    fi
+    if [[ "$migrating" = yes && "$operation" = sync ]]; then active=$(saved_layout); fi
     apply_deployment "$manifest" "$desired"
     if [[ "$operation" = uninstall ]]; then
         printf '%s is unplugged from %s\n' "$layout" "$target"
     else
         if [[ -f "$state/agent-hooks.json" ]]; then configure_agent_hooks "$target" "$state" yes; fi
+        if [[ "$migrating" = yes ]]; then
+            if [[ "$state" = "$target/$previous_state_name" || -n $(manifest_value "$manifest" "layouts/$previous_prefix.json") ]]; then
+                migrate_presentation "$previous_prefix" "$previous_prefix"
+            else
+                migrate_presentation "$legacy_prefix" "$legacy_layout"
+            fi
+            [[ ! -e "$target/$state_name" && ! -L "$target/$state_name" ]] || fail "Deployment state already exists: $target/$state_name"
+            mv -- "$state" "$target/$state_name"
+        fi
         printf '%s is ready in %s\n' "$layout" "$target"
+        if [[ "$operation" = install || "$active" = "$previous_prefix" || "$active" = "$legacy_layout" ]]; then
+            select_layout "$layout"
+        fi
     fi
 )
 

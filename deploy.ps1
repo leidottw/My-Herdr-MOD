@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1 and PowerShell 7 installer for the personal Herdr workspace.
+# Windows PowerShell 5.1 and PowerShell 7 installer for My Herdr MOD.
 param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateSet('install', 'sync', 'update', 'status', 'uninstall', 'enable-hooks', 'disable-hooks')]
@@ -9,8 +9,16 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agent-hooks.ps1')
 
-$layout = 'leidottw-workspace'
-$entries = @('mods/leidottw-agents', 'mods/leidottw-tabs', 'mods/leidottw-tasks', "layouts/$layout.json")
+$layout = 'my-herdr-mod'
+$stateName = ".$layout"
+$previousPrefix = 'task-workspace'
+$previousStateName = ".herdr-$previousPrefix"
+$legacyPrefix = 'leidottw'
+$legacyLayout = "$legacyPrefix-workspace"
+$legacyStateName = ".$legacyPrefix-herdr-mods"
+$currentEntries = @("mods/$layout-agents", "mods/$layout-tabs", "mods/$layout-tasks", "layouts/$layout.json")
+$previousEntries = @("mods/$previousPrefix-agents", "mods/$previousPrefix-tabs", "mods/$previousPrefix-tasks", "layouts/$previousPrefix.json")
+$legacyEntries = @("mods/$legacyPrefix-agents", "mods/$legacyPrefix-tabs", "mods/$legacyPrefix-tasks", "layouts/$legacyLayout.json")
 $metadata = @('gpui-kit.d.ts', 'jsconfig.json')
 
 function Get-PathKind([string] $Path) {
@@ -83,11 +91,14 @@ function Get-EntryFingerprint([string] $Path, [string] $Entry) {
 }
 
 function Test-Manifest($Manifest) {
-    if ($Manifest -isnot [Collections.IDictionary] -or ($Manifest.Count -and $Manifest.Count -ne $entries.Count)) {
+    if ($Manifest -isnot [Collections.IDictionary] -or ($Manifest.Count -and $Manifest.Count -ne $currentEntries.Count)) {
         throw 'Invalid deployment manifest.'
     }
     if ($Manifest.Count) {
-        foreach ($entry in $entries) {
+        $expected = if ($Manifest.Contains($currentEntries[0])) { $currentEntries }
+            elseif ($Manifest.Contains($previousEntries[0])) { $previousEntries }
+            else { $legacyEntries }
+        foreach ($entry in $expected) {
             if ($Manifest[$entry] -isnot [string] -or $Manifest[$entry] -cnotmatch '^[0-9a-f]{64}$') {
                 throw 'Invalid deployment manifest.'
             }
@@ -97,7 +108,7 @@ function Test-Manifest($Manifest) {
 
 function Get-SourceManifest {
     $manifest = [ordered]@{}
-    foreach ($entry in $entries) {
+    foreach ($entry in $currentEntries) {
         $source = Join-Path $PSScriptRoot $entry
         $expected = if ($entry.StartsWith('mods/')) { 'directory' } else { 'file' }
         if ((Get-PathKind $source) -ne $expected) { throw "Missing or invalid package entry: $source" }
@@ -151,9 +162,16 @@ function Copy-Deployment([string] $Target, [string] $State, $Before, $After) {
         if (-not $After[$entry] -or $After[$entry] -eq $Before[$entry]) { continue }
         $staged = Join-Path $staging "new-$i"
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $entry) -Destination $staged -Recurse -Force
-        if ($Before[$entry] -and $entry.StartsWith('mods/')) {
+        $metadataEntry = $entry
+        if (-not $Before[$entry] -and $entry.StartsWith("mods/$layout-")) {
+            foreach ($prefix in @($previousPrefix, $legacyPrefix)) {
+                $candidate = "mods/$prefix-" + $entry.Substring("mods/$layout-".Length)
+                if ($Before[$candidate]) { $metadataEntry = $candidate; break }
+            }
+        }
+        if ($Before[$metadataEntry] -and $entry.StartsWith('mods/')) {
             foreach ($name in $metadata) {
-                $existing = Join-Path (Join-Path $Target $entry) $name
+                $existing = Join-Path (Join-Path $Target $metadataEntry) $name
                 if ((Get-PathKind $existing) -eq 'file') {
                     [IO.File]::Copy($existing, (Join-Path $staged $name), $true)
                 }
@@ -175,8 +193,103 @@ function Copy-Deployment([string] $Target, [string] $State, $Before, $After) {
     } finally { Restore-Deployment $Target $State }
 }
 
+function Rename-SavedModReferences($Node, [string] $OldPrefix) {
+    if ($Node -is [Collections.IDictionary]) {
+        if ($Node['mod'] -cin @("$OldPrefix-agents", "$OldPrefix-tabs", "$OldPrefix-tasks")) {
+            $Node['mod'] = $layout + $Node['mod'].Substring($OldPrefix.Length)
+        }
+        foreach ($key in @($Node.Keys)) { Rename-SavedModReferences $Node[$key] $OldPrefix }
+    } elseif ($Node -is [array]) {
+        foreach ($child in $Node) { Rename-SavedModReferences $child $OldPrefix }
+    }
+}
+
+function Copy-SavedPresentation([string] $Target, [string] $OldPrefix, [string] $OldLayout) {
+    $saved = Join-Path $Target "layouts/.state/$OldLayout.json"
+    $renamed = Join-Path $Target "layouts/.state/$layout.json"
+    if ((Get-PathKind $saved) -eq 'file' -and -not (Get-PathKind $renamed)) {
+        $contents = $null
+        try { $contents = Read-ConfigObject $saved } catch {}
+        if ($contents) {
+            Rename-SavedModReferences $contents $OldPrefix
+            Write-ConfigObject $renamed $contents
+        }
+    }
+    foreach ($part in @('agents', 'tabs', 'tasks')) {
+        $source = Join-Path $Target "data/$OldPrefix-$part"
+        $destination = Join-Path $Target "data/$layout-$part"
+        if ((Get-PathKind $source) -eq 'directory' -and -not (Get-PathKind $destination)) {
+            Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
+        }
+    }
+}
+
+function Get-SavedLayout([string] $Target) {
+    try { return (Read-ConfigObject (Join-Path $Target 'shared.json')).layout }
+    catch { return $null }
+}
+
+function Set-HerdrLayout([string] $Target, [string] $Name) {
+    $cli = Get-Command herdr-app -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $executable = $cli.Source
+    if (-not $executable -and $env:LOCALAPPDATA) {
+        $candidate = Join-Path $env:LOCALAPPDATA 'Programs/herdr-app/herdr-app.exe'
+        if ([IO.File]::Exists($candidate)) { $executable = $candidate }
+    }
+    if (-not $executable) {
+        $candidate = Join-Path $HOME '.local/bin/herdr-app.exe'
+        if ([IO.File]::Exists($candidate)) { $executable = $candidate }
+    }
+    $sharedFile = Join-Path $Target 'shared.json'
+    if (-not $executable) {
+        if (Get-PathKind $sharedFile) { throw 'Cannot select a layout: herdr-app was not found.' }
+        return
+    }
+
+    $start = [Diagnostics.ProcessStartInfo]::new($executable, "do layout.switch --name $Name")
+    $start.EnvironmentVariables['HERDR_APP_HOME'] = $Target
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(10000)) { $process.Kill(); throw 'The Herdr layout switch timed out.' }
+            $reply = ($stderr.GetAwaiter().GetResult() + $stdout.GetAwaiter().GetResult()).Trim()
+            if ($process.ExitCode -eq 0) { Write-Output "Selected the $Name layout."; return }
+        } finally { $process.Dispose() }
+        if ($reply -match 'no Herdr window at [\s\S]*\(os error (2|61|111|10061)\)') {
+            $null = Get-PathKind $sharedFile
+            $settings = Read-ConfigObject $sharedFile
+            $settings['layout'] = $Name
+            Write-ConfigObject $sharedFile $settings
+            Write-Output "Herdr will open with the $Name layout."
+            return
+        }
+        if ($attempt -ne 3) { Start-Sleep -Milliseconds 250 }
+    }
+    throw "Could not select the $Name layout: $reply"
+}
+
 function Invoke-Deployment([string] $Target, [string] $Operation) {
-    $state = Join-Path $Target '.leidottw-herdr-mods'
+    $newState = Join-Path $Target $stateName
+    $previousState = Join-Path $Target $previousStateName
+    $legacyState = Join-Path $Target $legacyStateName
+    $state = $newState
+    $entries = $currentEntries
+    if (-not (Get-PathKind $newState)) {
+        if (Get-PathKind $previousState) {
+            $state = $previousState
+            $entries = $previousEntries + $currentEntries
+        } elseif (Get-PathKind $legacyState) {
+            $state = $legacyState
+            # Keep the original indices for interrupted upgrades from either older layout.
+            $entries = $legacyEntries + $previousEntries + $currentEntries
+        }
+    }
     if ($Operation -in @('status', 'uninstall', 'disable-hooks') -and -not (Get-PathKind $state)) {
         Write-Output 'The workspace is not installed by this project.'
         return
@@ -204,6 +317,13 @@ function Invoke-Deployment([string] $Target, [string] $Operation) {
             }
         )
         if ($conflicts.Count) { throw "These paths contain local changes or unmanaged files:`n  $($conflicts -join "`n  ")" }
+        $active = $null
+        if ($Operation -eq 'uninstall' -or ($Operation -eq 'sync' -and $state -ne $newState)) {
+            $active = Get-SavedLayout $Target
+        }
+        if ($Operation -eq 'uninstall' -and $active -in @($layout, $previousPrefix, $legacyLayout)) {
+            Set-HerdrLayout $Target 'main'
+        }
         if ($Operation -in @('enable-hooks', 'disable-hooks', 'uninstall')) {
             Set-AgentHooks $Target $state ($Operation -eq 'enable-hooks')
             if ($Operation -ne 'uninstall') { return }
@@ -217,13 +337,31 @@ function Invoke-Deployment([string] $Target, [string] $Operation) {
         if ($Operation -in @('sync', 'update') -and -not $manifest.Count) { throw 'The workspace is not installed. Run install to enable it.' }
         if ($Operation -eq 'update') { return }
         $desired = if ($Operation -eq 'uninstall') { [ordered]@{} } else { Get-SourceManifest }
+        if ($state -ne $newState -and $Operation -ne 'uninstall' -and [IO.File]::Exists((Join-Path $state 'agent-hooks.json'))) {
+            Set-AgentHooks $Target $state $true $true
+        }
         Copy-Deployment $Target $state $manifest $desired
-        if ($Operation -eq 'uninstall') { Write-Output "$layout is unplugged from $Target" }
+        if ($Operation -eq 'uninstall') {
+            Write-Output "$layout is unplugged from $Target"
+        }
         else {
             if ([IO.File]::Exists((Join-Path $state 'agent-hooks.json'))) { Set-AgentHooks $Target $state $true }
+            if ($state -ne $newState) {
+                if ($state -eq $previousState -or $manifest["layouts/$previousPrefix.json"]) {
+                    Copy-SavedPresentation $Target $previousPrefix $previousPrefix
+                } else {
+                    Copy-SavedPresentation $Target $legacyPrefix $legacyLayout
+                }
+                $lock.Dispose()
+                $lock = $null
+                Move-DeploymentPath $state $newState
+            }
             Write-Output "$layout is ready in $Target"
+            if ($Operation -eq 'install' -or $active -in @($previousPrefix, $legacyLayout)) {
+                Set-HerdrLayout $Target $layout
+            }
         }
-    } finally { $lock.Dispose() }
+    } finally { if ($lock) { $lock.Dispose() } }
 }
 
 try {
@@ -234,13 +372,14 @@ try {
     }
     $HerdrHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HerdrHome)
     if ($HerdrHome -eq $PSScriptRoot) { throw 'Use a Herdr app home separate from this Git checkout.' }
-    Invoke-Deployment $HerdrHome $Command
     if ($Command -eq 'update') {
+        Invoke-Deployment $HerdrHome $Command
         & git -C $PSScriptRoot pull --ff-only
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $PSCommandPath sync -HerdrHome $HerdrHome
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath sync -HerdrHome $HerdrHome
         exit $LASTEXITCODE
     }
+    Invoke-Deployment $HerdrHome $Command
 } catch {
     [Console]::Error.WriteLine("Herdr workspace: $_")
     exit 1

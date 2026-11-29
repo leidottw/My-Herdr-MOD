@@ -53,9 +53,15 @@ agent_hook_rules() {
 
 adjust_agent_settings() {
     local app=$1 before=$2 after=$3 config=$4
-    "$jq_bin" -ce --arg app "$app" --argjson before "$before" --argjson after "$after" '
+    "$jq_bin" -ce --arg app "$app" --arg name "$layout-tasks" --arg legacy "$legacy_prefix-herdr-tasks" \
+        --arg previous "herdr-$previous_prefix-tasks" \
+        --argjson before "$before" --argjson after "$after" '
         if $app == "agy" then
-            "leidottw-herdr-tasks" as $name | .[$name] as $existing
+            . as $config | .[$name] as $existing | [$legacy, $previous] as $former
+            | [$former[] | select($config[.] != null and $config[.] == $before)] as $managed
+            | if $before != null and $existing == null and $managed == [] and any($former[]; $config[.] != null)
+              then error("The previous agy hook group has local changes") else . end
+            | delpaths($managed | map([.]))
             | if $existing != null and $existing != $before and $existing != $after then error("The managed agy hook group has local changes")
               elif $after == null then del(.[$name]) else .[$name] = $after end
         else
@@ -101,12 +107,12 @@ complete_agent_hook_changes() {
 }
 
 configure_agent_hooks() {
-    local target=$1 state=$2 enable=$3 registry before after='{}' app path script rules
+    local target=$1 state=$2 enable=$3 mode=${4:-apply} registry before after='{}' app path script rules
     registry=$state/agent-hooks.json
     before=$(config_object "$registry")
     if [[ "$enable" = yes ]]; then
-        script=$target/mods/leidottw-tasks/sync-tasks.sh
-        [[ -f "$script" ]] || fail 'Run install or sync before enabling agent hooks.'
+        script=$target/mods/$layout-tasks/sync-tasks.sh
+        [[ "$mode" = check || -f "$script" ]] || fail 'Run install or sync before enabling agent hooks.'
         for app in codex claude agy; do
             path=$("$jq_bin" -r --arg app "$app" '.[$app].path // ""' <<< "$before")
             if [[ -z "$path" ]]; then
@@ -127,6 +133,7 @@ configure_agent_hooks() {
 
     # Store only owned rules so recovery re-reads unrelated settings from disk.
     apply_agent_hook_rules "$before" "$after" check
+    if [[ "$mode" = check ]]; then return; fi
     write_config "$state/agent-hooks-pending.json" \
         "$("$jq_bin" -cn --argjson before "$before" --argjson after "$after" '{$before, $after}')"
     complete_agent_hook_changes "$state"
