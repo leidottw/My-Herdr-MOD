@@ -32,7 +32,7 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 `install` 完成後會切到 `my-herdr-mod`。Herdr 關著時，安裝器會記住這個選擇，下次開啟時套用。在只裝 Herdr Core 的主機上，安裝器會部署檔案。暫時停用時可用 `Ctrl+Shift+L` 選另一個版面。若卸載時正使用本專案的版面，安裝器會先切回 `main`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
 
-使用 `my-herdr-mod` 版面時，Herdr 會在載入版面和每 30 分鐘檢查版本。一行安裝會檢查 GitHub 最新正式 Release，從 Git checkout 安裝則會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」。按「更新」會在執行 Herdr Desktop 的電腦上，於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
+使用 `my-herdr-mod` 版面時，Herdr 會在載入版面、遠端主機連線就緒以及每 30 分鐘檢查版本，範圍包含執行 Herdr Desktop 的本機與已連線且安裝過本專案的遠端 `herdr-core` 主機。一行安裝會檢查 GitHub 最新正式 Release，從 Git checkout 安裝則會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」。按「更新」會在對應電腦上於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
 
 手動更新時，一行安裝的使用者可以重新執行最新 Release 的安裝指令。自行 clone 的使用者可以執行 `update`，安裝器會執行 `git pull --ff-only` 再套用檔案。若直接解壓縮安裝，更新時下載新封存檔並執行 `sync`。
 
@@ -48,7 +48,7 @@ Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 
 
 安裝或同步後，在執行 agent 的電腦上啟用 hook。Windows 執行 `.\deploy.ps1 enable-hooks`。macOS 或 Ubuntu 執行 `bash deploy.sh enable-hooks`。安裝器會為 PATH 中的 Codex、Claude Code 和 Antigravity CLI（`agy`）加入 hook，保留各工具原有的設定。重新開啟或恢復 agent 工作階段後，hook 會在有 `HC_TERMINAL_ID` 的終端生效。Codex 首次需透過 `/hooks` 信任新增的兩個 hook。
 
-如果 agent 都跑在 Ubuntu，只要用該帳號在 Ubuntu 執行一次 `bash deploy.sh install` 和 `bash deploy.sh enable-hooks`。Ubuntu 上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料。
+如果 agent 都跑在只裝 `herdr-core` 的 Ubuntu 主機，只要用該帳號在 Ubuntu 執行一次一行安裝（或 `bash deploy.sh install`）並執行 `bash deploy.sh enable-hooks`（若使用一行安裝，可執行 `bash "${XDG_DATA_HOME:-$HOME/.local/share}/my-herdr-mod/source/deploy.sh" enable-hooks`）。Ubuntu 上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料；之後版本更新也會由 Herdr Desktop 一併提示並觸發遠端升級。
 
 從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會遷移版面檔、mod 目錄和已登錄的 hooks。若原本正在用舊版面，會自動切到 `my-herdr-mod`。遷移後 Codex 會要求重新信任新定義。
 

@@ -1,33 +1,110 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { appHome, exec, readTextFile, window } from "herdr";
+import { appHome, exec, machines, readTextFile, window } from "herdr";
 
 export const UPDATE_INTERVAL = 30 * 60 * 1000;
 const DEFER_INTERVAL = 24 * 60 * 60 * 1000;
 const JOB_TIMEOUT = 10 * 60 * 1000;
 const REVISION = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-async function readUpdateFile(name) {
-  try { return JSON.parse(await readTextFile(`${appHome()}/.my-herdr-mod/${name}.json`)); }
-  catch { return null; }
+function targetKey(machine) {
+  return machine ?? "local";
 }
 
-async function readSource() {
-  const source = await readUpdateFile("update-source");
+function joinPath(base, ...parts) {
+  const sep = base.includes("\\") ? "\\" : "/";
+  return [base.replace(/[\\/]+$/, ""), ...parts].join(sep);
+}
+
+function connectedMachines() {
+  if (typeof machines !== "function") return [];
+  const seen = new Set();
+  const names = [];
+  for (const item of machines() ?? []) {
+    if (item?.name && item.layout === "ready" && !seen.has(item.name)) {
+      seen.add(item.name);
+      names.push(item.name);
+    }
+  }
+  return names;
+}
+
+function localTarget() {
+  return {
+    key: "local",
+    machine: null,
+    home: appHome(),
+    platform: window()?.platform === "windows" ? "windows" : "posix",
+  };
+}
+
+async function probeRemoteTarget(machine) {
+  try {
+    const posix = await exec(
+      "/bin/bash",
+      ["-c", 'printf %s "${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"'],
+      { on: machine, timeout: 10000 },
+    );
+    const home = posix.stdout?.trim();
+    if (posix.code === 0 && home?.startsWith("/")) {
+      return { key: machine, machine, home, platform: "posix" };
+    }
+  } catch {}
+  try {
+    const ps = await exec(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        '$t = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path (if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME ".config" }) "herdr-app" }; [Console]::Out.WriteLine($t)',
+      ],
+      { on: machine, timeout: 10000 },
+    );
+    const home = ps.stdout?.trim();
+    if (ps.code === 0 && /^(?:[a-z]:[\\/]|\\\\)/i.test(home ?? "")) {
+      return { key: machine, machine, home, platform: "windows" };
+    }
+  } catch {}
+  return null;
+}
+
+async function readUpdateFile(target, name) {
+  const file = joinPath(target.home, ".my-herdr-mod", `${name}.json`);
+  try {
+    const text = await (target.machine ? readTextFile(file, { on: target.machine }) : readTextFile(file));
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readSource(target) {
+  const source = await readUpdateFile(target, "update-source");
   const checkout = source?.checkout;
   return typeof checkout === "string" && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(checkout) ? source : null;
 }
 
-async function publishedRevision(git, repository) {
+function latestReleaseTag(slug, releaseCache) {
+  if (releaseCache?.has(slug)) return releaseCache.get(slug);
+  const request = (async () => {
+    const curl = window()?.platform === "windows" ? "curl.exe" : "curl";
+    const latest = await exec(curl, ["-fsS", "--max-time", "10", `https://api.github.com/repos/${slug}/releases/latest`], { timeout: 15000 });
+    if (latest.code) return null;
+    const tag = JSON.parse(latest.stdout)?.tag_name;
+    return typeof tag === "string" && /^v[\w.-]+$/.test(tag) ? tag : null;
+  })();
+  releaseCache?.set(slug, request);
+  return request;
+}
+
+async function publishedRevision(git, repository, releaseCache) {
   const slug = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\.git$/.exec(repository)?.[1];
   if (!slug) return null;
   const origin = await git("config", "--local", "--get", "remote.origin.url");
   if (origin.code || origin.stdout.trim() !== repository) return null;
-  const curl = window()?.platform === "windows" ? "curl.exe" : "curl";
-  const latest = await exec(curl, ["-fsS", "--max-time", "10", `https://api.github.com/repos/${slug}/releases/latest`], { timeout: 15000 });
-  if (latest.code) return null;
-  const tag = JSON.parse(latest.stdout)?.tag_name;
-  if (typeof tag !== "string" || !/^v[\w.-]+$/.test(tag)) return null;
+  const tag = await latestReleaseTag(slug, releaseCache);
+  if (!tag) return null;
   const ref = `refs/tags/${tag}`;
   const peeled = `${ref}^{}`;
   const refs = await git("ls-remote", "--exit-code", "origin", ref, peeled);
@@ -47,13 +124,14 @@ async function trackedRevision(git) {
   return latest.code || reportedRef !== ref ? null : revision;
 }
 
-export async function findUpdate({ checkout, releaseRepo }) {
-  const git = (...args) => exec("git", ["-C", checkout, ...args], { timeout: 15000 });
+export async function findUpdate({ checkout, releaseRepo }, target = null, releaseCache = null) {
+  const execOptions = target?.machine ? { on: target.machine, timeout: 15000 } : { timeout: 15000 };
+  const git = (...args) => exec("git", ["-C", checkout, ...args], execOptions);
   const [head, changes] = await Promise.all([
     git("rev-parse", "HEAD"), git("status", "--porcelain"),
   ]);
   if (head.code || changes.code || changes.stdout.trim()) return null;
-  const revision = await (releaseRepo ? publishedRevision(git, releaseRepo) : trackedRevision(git));
+  const revision = await (releaseRepo ? publishedRevision(git, releaseRepo, releaseCache) : trackedRevision(git));
   if (!REVISION.test(revision ?? "") || revision === head.stdout.trim()) return null;
   const ancestry = await git("merge-base", "--is-ancestor", head.stdout.trim(), revision);
   // A newly advertised object need not be in the local clone yet. The updater
@@ -62,38 +140,135 @@ export async function findUpdate({ checkout, releaseRepo }) {
 }
 
 export class Updates {
-  deferred(revision) {
+  constructor() {
+    this.offers = [];
+    this.jobs = [];
+    this.seenMachines = new Set();
+    this.remoteTargets = new Map();
+    this.checking = false;
+    this.polling = false;
+  }
+
+  get offer() {
+    return this.offers[0] ?? null;
+  }
+
+  get job() {
+    return this.jobs[0] ?? null;
+  }
+
+  get failed() {
+    return this.offers.some(item => item.failed);
+  }
+
+  readDeferred() {
+    const now = Date.now();
     try {
       const saved = JSON.parse(localStorage.getItem("deferredUpdate") ?? "null");
-      return saved?.revision === revision && saved.until > Date.now();
-    } catch { return false; }
+      if (!saved || typeof saved !== "object") return {};
+      const entries = saved.targets && typeof saved.targets === "object"
+        ? saved.targets
+        : typeof saved.revision === "string" && typeof saved.until === "number"
+          ? { local: { revision: saved.revision, until: saved.until } }
+          : {};
+      const active = {};
+      for (const [key, entry] of Object.entries(entries)) {
+        if (typeof entry?.revision === "string" && typeof entry?.until === "number" && entry.until > now) {
+          active[key] = { revision: entry.revision, until: entry.until };
+        }
+      }
+      return active;
+    } catch {
+      return {};
+    }
+  }
+
+  deferred(key, revision) {
+    const entry = this.readDeferred()[key];
+    return entry?.revision === revision && entry.until > Date.now();
+  }
+
+  async resolveTarget(machine) {
+    if (!machine) return localTarget();
+    if (this.remoteTargets.has(machine)) return this.remoteTargets.get(machine);
+    const target = await probeRemoteTarget(machine);
+    if (target) this.remoteTargets.set(machine, target);
+    return target;
   }
 
   check(cx) {
-    if (this.checking || this.job || this.offer || window()?.visible === false) return;
+    if (this.checking || window()?.visible === false) return;
+    const connected = connectedMachines();
+    const activeKeys = new Set([...this.jobs, ...this.offers].map(item => item.key));
+    const candidates = [null, ...connected].filter(machine => !activeKeys.has(targetKey(machine)));
+    if (!candidates.length) {
+      for (const name of connected) this.seenMachines.add(name);
+      return;
+    }
     this.checking = true;
     cx.spawn(async (next) => {
       try {
-        const source = await readSource();
-        if (!source) return;
-        const { checkout } = source;
-        const result = await readUpdateFile("update-status");
-        if (REVISION.test(result?.revision ?? "") && ["running", "failed"].includes(result.status)) {
-          const operation = { checkout, revision: result.revision, since: 1000 * result.started };
-          if (result.status === "running" && Date.now() - operation.since < JOB_TIMEOUT) {
-            this.job = operation;
-            return;
+        const releaseCache = new Map();
+        const foundJobs = new Map();
+        const foundOffers = new Map();
+        await Promise.all(candidates.map(async (machine) => {
+          try {
+            if (machine) this.seenMachines.add(machine);
+            const target = await this.resolveTarget(machine);
+            if (!target) return;
+            const source = await readSource(target);
+            if (!source) return;
+            const { checkout } = source;
+            const result = await readUpdateFile(target, "update-status");
+            if (REVISION.test(result?.revision ?? "") && ["running", "failed"].includes(result.status)) {
+              const startedMs = 1000 * result.started;
+              if (result.status === "running" && Date.now() - startedMs < JOB_TIMEOUT) {
+                foundJobs.set(target.key, {
+                  ...target,
+                  checkout,
+                  revision: result.revision,
+                  since: Math.min(Date.now(), startedMs),
+                  previousStarted: 0,
+                  previousStatus: null,
+                });
+                return;
+              }
+              if (!this.deferred(target.key, result.revision)) {
+                foundOffers.set(target.key, {
+                  ...target,
+                  checkout,
+                  revision: result.revision,
+                  failed: true,
+                  previousStarted: result.started ?? 0,
+                });
+                return;
+              }
+            }
+            const update = await findUpdate(source, target, releaseCache);
+            if (update && !this.deferred(target.key, update.revision)) {
+              foundOffers.set(target.key, {
+                ...target,
+                checkout: update.checkout,
+                revision: update.revision,
+                failed: false,
+                previousStarted: result?.revision === update.revision ? (result.started ?? 0) : 0,
+              });
+            }
+          } catch {
+            // A check can be retried later if Git, the remote machine, or the network is unavailable.
           }
-          if (!this.deferred(operation.revision)) {
-            this.offer = operation;
-            this.failed = true;
-            return;
+        }));
+        const order = new Map([null, ...connected].map((machine, index) => [targetKey(machine), index]));
+        const merge = (existing, discovered) => {
+          const byKey = new Map(existing.map(item => [item.key, item]));
+          for (const [key, item] of discovered) {
+            if (!byKey.has(key)) byKey.set(key, item);
           }
-        }
-        const update = await findUpdate(source);
-        if (update && !this.deferred(update.revision)) this.offer = update;
-      } catch {
-        // A check can be retried later if Git or the network is unavailable.
+          return [...byKey.values()].sort((a, b) => (order.get(a.key) ?? Infinity) - (order.get(b.key) ?? Infinity));
+        };
+        this.jobs = merge(this.jobs, foundJobs);
+        const jobKeys = new Set(this.jobs.map(job => job.key));
+        this.offers = merge(this.offers, foundOffers).filter(offer => !jobKeys.has(offer.key));
       } finally {
         this.checking = false;
         next.notify();
@@ -101,55 +276,102 @@ export class Updates {
     });
   }
 
+  syncMachines(cx) {
+    const ready = new Set(connectedMachines());
+    for (const name of [...this.seenMachines]) {
+      if (!ready.has(name)) {
+        this.seenMachines.delete(name);
+        this.remoteTargets.delete(name);
+      }
+    }
+    const keptOffers = this.offers.filter(offer => !offer.machine || ready.has(offer.machine));
+    const dropped = keptOffers.length !== this.offers.length;
+    if (dropped) {
+      this.offers = keptOffers;
+      cx.notify();
+    }
+    if ([...ready].some(name => !this.seenMachines.has(name))) {
+      this.check(cx);
+    }
+  }
+
   later(cx) {
-    if (!this.offer) return;
-    localStorage.setItem("deferredUpdate", JSON.stringify({ revision: this.offer.revision, until: Date.now() + DEFER_INTERVAL }));
-    this.offer = null;
-    this.failed = false;
+    if (!this.offers.length) return;
+    const targets = this.readDeferred();
+    const until = Date.now() + DEFER_INTERVAL;
+    for (const offer of this.offers) {
+      targets[offer.key] = { revision: offer.revision, until };
+    }
+    localStorage.setItem("deferredUpdate", JSON.stringify({ targets }));
+    this.offers = [];
     cx.notify();
   }
 
   apply(cx) {
-    if (!this.offer || this.job) return;
-    const { checkout, revision } = this.offer;
-    const target = appHome();
-    const [command, ...args] = window()?.platform === "windows"
-      ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", `${checkout}/deploy.ps1`, "update", "-HerdrHome", target, "-Background", "-Revision", revision]
-      : ["/bin/bash", `${checkout}/deploy.sh`, "--home", target, "update", "--background", "--revision", revision];
-    const job = { checkout, revision, since: Date.now() };
-    this.job = job;
-    this.offer = null;
-    this.failed = false;
+    if (!this.offers.length || this.jobs.length) return;
+    const pending = this.offers;
+    this.offers = [];
+    const startedJobs = pending.map(offer => ({
+      ...offer,
+      since: Date.now(),
+      previousStatus: offer.failed ? "failed" : null,
+    }));
+    this.jobs = startedJobs;
     cx.notify();
     cx.spawn(async (next) => {
-      try {
-        const started = await exec(command, args, { timeout: 15000 });
-        if (started.code !== 0) throw new Error("Could not start update");
-      } catch {
-        if (this.job === job) {
-          this.offer = job;
-          this.job = null;
-          this.failed = true;
-          next.notify();
+      await Promise.all(startedJobs.map(async (job) => {
+        const [command, ...args] = job.platform === "windows"
+          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, "-Background", "-Revision", job.revision]
+          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", "--background", "--revision", job.revision];
+        try {
+          const started = await exec(command, args, job.machine ? { on: job.machine, timeout: 15000 } : { timeout: 15000 });
+          if (started.code !== 0) throw new Error("Could not start update");
+        } catch {
+          if (this.jobs.includes(job)) {
+            this.jobs = this.jobs.filter(item => item !== job);
+            if (!this.offers.some(item => item.key === job.key)) {
+              this.offers = [...this.offers, { ...job, failed: true }];
+            }
+          }
         }
-      }
+      }));
+      next.notify();
     });
   }
 
   progress(cx) {
-    if (!this.job || this.polling) return;
-    const job = this.job;
+    if (!this.jobs.length || this.polling) return;
+    const active = [...this.jobs];
     this.polling = true;
     cx.spawn(async (next) => {
       try {
-        const result = await readUpdateFile("update-status");
-        const current = result?.revision === job.revision && result.started >= Math.floor(job.since / 1000);
-        if (current && result.status === "completed") this.job = null;
-        else if ((current && result.status === "failed") || Date.now() - job.since > JOB_TIMEOUT) {
-          this.offer = job;
-          this.job = null;
-          this.failed = true;
-        }
+        await Promise.all(active.map(async (job) => {
+          const result = await readUpdateFile(job, "update-status");
+          const isCompleted = result?.status === "completed" && result.revision === job.revision &&
+            (job.previousStatus === "failed"
+              ? result.started >= job.previousStarted
+              : result.started >= Math.floor(job.since / 1000) - 300);
+          const isFailed = result?.status === "failed" && result.revision === job.revision &&
+            (job.previousStatus === "failed"
+              ? result.started > job.previousStarted
+              : result.started >= Math.floor(job.since / 1000) - 300);
+          const timedOut = Date.now() - job.since > JOB_TIMEOUT;
+          if (isCompleted) {
+            this.jobs = this.jobs.filter(item => item !== job);
+          } else if (isFailed || timedOut) {
+            this.jobs = this.jobs.filter(item => item !== job);
+            if (!this.offers.some(item => item.key === job.key)) {
+              this.offers = [
+                ...this.offers,
+                {
+                  ...job,
+                  failed: true,
+                  previousStarted: result?.revision === job.revision ? (result.started ?? job.previousStarted) : job.previousStarted,
+                },
+              ];
+            }
+          }
+        }));
       } finally {
         this.polling = false;
         next.notify();
@@ -158,12 +380,20 @@ export class Updates {
   }
 
   render(theme) {
-    if (!this.offer && !this.job) return null;
-    const button = (id, label, onClick) => div().id(id).px(6).py(3).rounded(5).cursor_pointer()
-      .hover(el => el.bg(theme.hover)).on_click(onClick).child(label);
+    if (!this.offers.length && !this.jobs.length) return null;
+    const items = this.jobs.length ? this.jobs : this.offers;
+    const names = items.map(item => item.machine ?? "本機");
+    const suffix = items.length === 1 ? (items[0].machine ? `（${items[0].machine}）` : "") : `（${items.length} 台）`;
+    const label = this.jobs.length
+      ? `正在更新 My Herdr MOD${suffix}…`
+      : this.failed
+        ? `更新失敗${suffix}`
+        : `My Herdr MOD 有新版${suffix}`;
+    const button = (id, text, onClick) => div().id(id).px(6).py(3).rounded(5).cursor_pointer()
+      .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
     return h_flex().id("my-herdr-mod-update").flex_none().items_center().gap(4).px(6).text_size(11).text_color(theme.foreground)
-      .child(div().child(this.job ? "正在更新 My Herdr MOD…" : this.failed ? "更新失敗" : "My Herdr MOD 有新版"))
-      .when(Boolean(this.offer), el => el
+      .child(div().tooltip(names.join("、")).child(label))
+      .when(!this.jobs.length && this.offers.length > 0, el => el
         .child(button("apply-update", this.failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
         .child(button("defer-update", "稍後", (_event, cx) => this.later(cx))));
   }

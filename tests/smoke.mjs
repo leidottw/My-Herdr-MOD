@@ -133,16 +133,31 @@ try {
   const source = fs.readFileSync(path.join(repo, "mods/my-herdr-mod-tabs/updates.js"), "utf8")
     .replace(/\r\n/g, "\n").replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
   const commands = [];
+  const deployCalls = [];
+  const probeCalls = [];
+  const remoteHomes = new Map();
+  let machineList = [{ name: null, layout: "ready" }];
   const jobs = [];
   const values = new Map();
   const sandbox = {
     appHome: () => home,
+    machines: () => machineList,
     window: () => ({ platform: windows ? "windows" : "macos" }),
     localStorage: { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value) },
     readTextFile: async (file) => fs.readFileSync(file, "utf8"),
-    exec: async (command, args) => {
+    exec: async (command, args, options) => {
+      if (command === "/bin/bash" && args[0] === "-c") {
+        probeCalls.push({ command, on: options?.on ?? null });
+        if (process.platform === "win32") return { code: 1, stdout: "", stderr: "bash not available" };
+        return { code: 0, stdout: remoteHomes.get(options?.on) ?? "", stderr: "" };
+      }
+      if (command === "powershell.exe" && args.includes("-Command")) {
+        probeCalls.push({ command, on: options?.on ?? null });
+        return { code: 0, stdout: `${remoteHomes.get(options?.on) ?? ""}\r\n`, stderr: "" };
+      }
       if (command === "/bin/bash" || command === "powershell.exe") {
         commands.push(args);
+        deployCalls.push({ command, args, on: options?.on ?? null });
         return { code: 0 };
       }
       const result = call(command, args, { check: false });
@@ -209,9 +224,9 @@ try {
   assert.equal(call("git", ["-C", publishedCheckout, "rev-parse", "HEAD"]).stdout.trim(), original);
   assert.equal(json(path.join(state, "update-source.json")).releaseRepo, repositoryUrl);
   const exec = sandbox.exec;
-  sandbox.exec = async (command, args) => command.startsWith("curl")
+  sandbox.exec = async (command, args, options) => command.startsWith("curl")
     ? { code: 0, stdout: '{"tag_name":"v0.2.0"}' }
-    : exec(command, args);
+    : exec(command, args, options);
   const publishedOffer = await sandbox.findUpdate(json(path.join(state, "update-source.json")));
   assert.equal(publishedOffer?.revision, approved);
   const args = windows ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
@@ -227,6 +242,77 @@ try {
   }
   assert.equal(json(path.join(state, "update-status.json")).status, "completed");
   assert.equal(call("git", ["-C", publishedCheckout, "rev-parse", "HEAD"]).stdout.trim(), approved);
+
+  const remoteHome = path.join(fixture, "remote home");
+  const remoteState = path.join(remoteHome, ".my-herdr-mod");
+  const remoteCheckout = path.join(fixture, "remote source");
+  const uninstalledHome = path.join(fixture, "uninstalled home");
+  fs.mkdirSync(remoteState, { recursive: true });
+  fs.mkdirSync(uninstalledHome, { recursive: true });
+  call("git", ["clone", "--quiet", origin, remoteCheckout]);
+  call("git", ["-C", remoteCheckout, "reset", "--quiet", "--hard", original]);
+  const latest = git("rev-parse", "HEAD");
+  fs.writeFileSync(path.join(remoteState, "update-source.json"), JSON.stringify({ checkout: remoteCheckout, releaseRepo: "" }));
+  remoteHomes.set("remote-box", remoteHome);
+  remoteHomes.set("uninstalled-box", uninstalledHome);
+
+  values.clear();
+  commands.length = 0;
+  deployCalls.length = 0;
+  probeCalls.length = 0;
+  machineList = [
+    { name: null, layout: "ready" },
+    { name: "remote-box", layout: "loading" },
+    { name: "uninstalled-box", layout: "ready" },
+  ];
+  updates.syncMachines(cx);
+  await Promise.all(jobs.splice(0));
+  assert.ok(!probeCalls.some(entry => entry.on === "remote-box"));
+  assert.ok(probeCalls.some(entry => entry.on === "uninstalled-box"));
+  assert.equal(updates.offer, null);
+
+  machineList = [
+    { name: null, layout: "ready" },
+    { name: "remote-box", layout: "ready" },
+    { name: "uninstalled-box", layout: "ready" },
+  ];
+  updates.syncMachines(cx);
+  await Promise.all(jobs.splice(0));
+  if (process.platform === "win32") {
+    assert.ok(probeCalls.some(entry => entry.on === "remote-box" && entry.command === "powershell.exe"));
+  } else {
+    assert.ok(probeCalls.some(entry => entry.on === "remote-box" && entry.command === "/bin/bash"));
+  }
+  assert.equal(updates.offer?.machine, "remote-box");
+  assert.equal(updates.offer?.revision, latest);
+
+  updates.later(cx);
+  assert.equal(updates.offer, null);
+  updates.check(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.offer, null);
+
+  values.clear();
+  updates.check(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.offer?.machine, "remote-box");
+  assert.equal(updates.offer?.revision, latest);
+  updates.apply(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(deployCalls.length, 1);
+  assert.equal(deployCalls[0].on, "remote-box");
+  assert.equal(deployCalls[0].args.at(-1), latest);
+
+  fs.writeFileSync(path.join(remoteState, "update-status.json"), JSON.stringify({
+    revision: latest,
+    status: "completed",
+    started: Math.floor(Date.now() / 1000) - 5,
+  }));
+  updates.progress(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.job, null);
+  assert.equal(updates.offer, null);
+
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {
   fs.rmSync(fixture, { recursive: true, force: true });

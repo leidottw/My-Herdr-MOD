@@ -39,7 +39,7 @@ export default class Tabs extends View {
     if (!checking()) {
       this.updates.check(cx);
       cx.timer.every(UPDATE_INTERVAL, next => this.updates.check(next));
-      cx.timer.every(2000, next => this.updates.progress(next));
+      cx.timer.every(2000, next => { this.updates.progress(next); this.updates.syncMachines(next); });
     }
   }
 
