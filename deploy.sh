@@ -271,6 +271,57 @@ take_lock() {
     fi || fail 'Another My Herdr MOD operation is running. Retry after it finishes.'
 }
 
+record_update_source() {
+    local file=$target/$state_name/update-source.json prefix release_repo
+    if prefix=$(git -C "$repo" rev-parse --show-prefix 2>/dev/null) && [[ -z "$prefix" ]]; then
+        release_repo=$(git -C "$repo" config --local --get my-herdr-mod.release-repo || :)
+        write_config "$file" "$("$jq_bin" -cn --arg checkout "$repo" --arg releaseRepo "$release_repo" '{$checkout, $releaseRepo}')"
+    elif [[ -f "$file" ]]; then
+        rm -f -- "$file"
+    fi
+}
+
+write_update_status() {
+    write_config "$update_state/update-status.json" "$("$jq_bin" -cn --arg revision "$update_revision" \
+        --arg status "$1" --argjson started "$update_started" '{$revision, $status, $started}')"
+}
+
+finish_update() {
+    local result=$?
+    trap - EXIT
+    if [[ "$result" = 0 ]]; then write_update_status completed; else write_update_status failed; fi
+    exit "$result"
+}
+
+apply_approved_update() (
+    update_revision=$1
+    [[ "$update_revision" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || fail 'Invalid update revision.'
+    update_state=$target/$state_name
+    [[ $(path_kind "$update_state") = directory ]] || fail 'Install My Herdr MOD before updating.'
+    path_kind "$update_state/update-lock" >/dev/null
+    exec 8>>"$update_state/update-lock"
+    take_lock 8
+    update_started=$(date +%s)
+    write_update_status running
+    trap finish_update EXIT
+
+    deploy update
+    local changes release_repo
+    changes=$(git -C "$repo" status --porcelain)
+    [[ -z "$changes" ]] || fail 'Commit or save the checkout changes before updating.'
+    release_repo=$(git -C "$repo" config --local --get my-herdr-mod.release-repo || :)
+    if [[ -n "$release_repo" ]]; then
+        [[ "$release_repo" = "$(git -C "$repo" config --local --get remote.origin.url)" ]] || fail 'The published release source has changed.'
+        GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --quiet --no-tags origin "$update_revision"
+    else
+        GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --quiet --no-tags
+        git -C "$repo" merge-base --is-ancestor "$update_revision" '@{upstream}' || fail 'The approved revision is no longer on the tracked branch.'
+    fi
+    git -C "$repo" merge-base --is-ancestor HEAD "$update_revision" || fail 'The approved revision cannot fast-forward this checkout.'
+    git -C "$repo" merge --ff-only "$update_revision"
+    /bin/bash "$repo/deploy.sh" --home "$target" sync
+)
+
 deploy() (
     local operation=$1 manifest desired kind lock active='' migrating=no
     if [[ "$operation" = status || "$operation" = uninstall || "$operation" = disable-hooks ]]; then
@@ -349,6 +400,7 @@ deploy() (
     if [[ "$migrating" = yes && "$operation" = sync ]]; then active=$(saved_layout); fi
     apply_deployment "$manifest" "$desired"
     if [[ "$operation" = uninstall ]]; then
+        rm -f -- "$state/update-source.json" "$state/update-status.json"
         printf '%s is unplugged from %s\n' "$layout" "$target"
     else
         if [[ -f "$state/agent-hooks.json" ]]; then configure_agent_hooks "$target" "$state" yes; fi
@@ -361,6 +413,7 @@ deploy() (
             [[ ! -e "$target/$state_name" && ! -L "$target/$state_name" ]] || fail "Deployment state already exists: $target/$state_name"
             mv -- "$state" "$target/$state_name"
         fi
+        record_update_source
         printf '%s is ready in %s\n' "$layout" "$target"
         if [[ "$operation" = install || "$active" = "$previous_prefix" || "$active" = "$legacy_layout" ]]; then
             select_layout "$layout"
@@ -376,10 +429,21 @@ if [[ "${1:-}" = --home ]]; then
 fi
 if [[ "$target" = '~/'* ]]; then target=$HOME/${target:2}; fi
 if [[ "$target" != /* ]]; then target=$PWD/$target; fi
+if [[ $# -eq 4 && "$1" = update && "$2" = --background && "$3" = --revision ]]; then
+    nohup /bin/bash "$repo/deploy.sh" --home "$target" update --revision "$4" </dev/null >/dev/null 2>&1 &
+    exit
+fi
+if [[ $# -eq 3 && "$1" = update && "$2" = --revision ]]; then
+    apply_approved_update "$3"
+    exit
+fi
 [[ $# -eq 1 ]] || fail 'Usage: bash deploy.sh [--home PATH] {install|sync|update|status|uninstall|enable-hooks|disable-hooks}'
 case "$1" in
     install|sync|status|uninstall|enable-hooks|disable-hooks) deploy "$1" ;;
     update)
+        if [[ -n "$(git -C "$repo" config --local --get my-herdr-mod.release-repo || :)" ]]; then
+            fail 'Use the Herdr update prompt or run the installer from the latest GitHub Release.'
+        fi
         deploy update
         git -C "$repo" pull --ff-only
         exec /bin/bash "$repo/deploy.sh" --home "$target" sync

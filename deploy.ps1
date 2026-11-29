@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateSet('install', 'sync', 'update', 'status', 'uninstall', 'enable-hooks', 'disable-hooks')]
     [string] $Command,
-    [Alias('Home')][string] $HerdrHome
+    [Alias('Home')][string] $HerdrHome,
+    [ValidatePattern('\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z')][string] $Revision,
+    [switch] $Background
 )
 
 $ErrorActionPreference = 'Stop'
@@ -274,6 +276,63 @@ function Set-HerdrLayout([string] $Target, [string] $Name) {
     throw "Could not select the $Name layout: $reply"
 }
 
+function Register-UpdateSource([string] $State) {
+    $file = Join-Path $State 'update-source.json'
+    $isCheckout = $false
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        try {
+            $prefix = & git -C $PSScriptRoot rev-parse --show-prefix 2>$null
+            $isCheckout = $LASTEXITCODE -eq 0 -and -not $prefix
+        } catch {}
+    }
+    if ($isCheckout) {
+        $releaseRepo = & git -C $PSScriptRoot config --local --default '' --get my-herdr-mod.release-repo
+        Write-ConfigObject $file @{checkout = $PSScriptRoot; releaseRepo = [string]$releaseRepo}
+    } elseif ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
+}
+
+function Invoke-UpdateGit([string[]] $Arguments) {
+    & git -C $PSScriptRoot @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Git $($Arguments[0]) failed during the update." }
+}
+
+function Invoke-ApprovedUpdate([string] $Target, [string] $ApprovedRevision) {
+    $state = Join-Path $Target $stateName
+    if ((Get-PathKind $state) -ne 'directory') { throw 'Install My Herdr MOD before updating.' }
+    $lockPath = Join-Path $state 'update-lock'
+    $null = Get-PathKind $lockPath
+    $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    $result = Join-Path $state 'update-status.json'
+    $started = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $updateStatus = @{revision = $ApprovedRevision; status = 'running'; started = $started}
+    $oldPrompt = $env:GIT_TERMINAL_PROMPT
+    try {
+        Write-ConfigObject $result $updateStatus
+        Invoke-Deployment $Target 'update'
+        if (@(Invoke-UpdateGit @('status', '--porcelain')).Count) { throw 'Commit or save the checkout changes before updating.' }
+        $env:GIT_TERMINAL_PROMPT = '0'
+        $releaseRepo = & git -C $PSScriptRoot config --local --get my-herdr-mod.release-repo
+        if ($releaseRepo) {
+            if ($releaseRepo -cne (Invoke-UpdateGit @('config', '--local', '--get', 'remote.origin.url'))) {
+                throw 'The published release source has changed.'
+            }
+            Invoke-UpdateGit @('fetch', '--quiet', '--no-tags', 'origin', $ApprovedRevision)
+        } else {
+            Invoke-UpdateGit @('fetch', '--quiet', '--no-tags')
+            Invoke-UpdateGit @('merge-base', '--is-ancestor', $ApprovedRevision, '@{upstream}')
+        }
+        Invoke-UpdateGit @('merge-base', '--is-ancestor', 'HEAD', $ApprovedRevision)
+        Invoke-UpdateGit @('merge', '--ff-only', $ApprovedRevision)
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $PSCommandPath sync -HerdrHome $Target
+        if ($LASTEXITCODE -ne 0) { throw 'Deploying the approved update failed.' }
+        $updateStatus.status = 'completed'
+    } finally {
+        $env:GIT_TERMINAL_PROMPT = $oldPrompt
+        if ($updateStatus.status -eq 'running') { $updateStatus.status = 'failed' }
+        try { Write-ConfigObject $result $updateStatus } finally { $lock.Dispose() }
+    }
+}
+
 function Invoke-Deployment([string] $Target, [string] $Operation) {
     $newState = Join-Path $Target $stateName
     $previousState = Join-Path $Target $previousStateName
@@ -342,6 +401,8 @@ function Invoke-Deployment([string] $Target, [string] $Operation) {
         }
         Copy-Deployment $Target $state $manifest $desired
         if ($Operation -eq 'uninstall') {
+            [IO.File]::Delete((Join-Path $state 'update-source.json'))
+            [IO.File]::Delete((Join-Path $state 'update-status.json'))
             Write-Output "$layout is unplugged from $Target"
         }
         else {
@@ -356,6 +417,7 @@ function Invoke-Deployment([string] $Target, [string] $Operation) {
                 $lock = $null
                 Move-DeploymentPath $state $newState
             }
+            Register-UpdateSource $newState
             Write-Output "$layout is ready in $Target"
             if ($Operation -eq 'install' -or $active -in @($previousPrefix, $legacyLayout)) {
                 Set-HerdrLayout $Target $layout
@@ -372,7 +434,22 @@ try {
     }
     $HerdrHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HerdrHome)
     if ($HerdrHome -eq $PSScriptRoot) { throw 'Use a Herdr app home separate from this Git checkout.' }
+    if ($Background) {
+        if ($Command -ne 'update' -or -not $Revision) { throw '-Background requires update and -Revision.' }
+        $hostPath = (Get-Process -Id $PID).Path
+        $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" update -HerdrHome `"$HerdrHome`" -Revision $Revision"
+        Start-Process -FilePath $hostPath -ArgumentList $arguments -WindowStyle Hidden
+        return
+    }
+    if ($Revision) {
+        if ($Command -ne 'update') { throw '-Revision applies only to update.' }
+        Invoke-ApprovedUpdate $HerdrHome $Revision
+        return
+    }
     if ($Command -eq 'update') {
+        if (& git -C $PSScriptRoot config --local --get my-herdr-mod.release-repo) {
+            throw 'Use the Herdr update prompt or run the installer from the latest GitHub Release.'
+        }
         Invoke-Deployment $HerdrHome $Command
         & git -C $PSScriptRoot pull --ff-only
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

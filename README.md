@@ -20,6 +20,8 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 `install` 完成後會切到 `my-herdr-mod`。Herdr 關著時，安裝器會記住這個選擇，下次開啟時套用。在只裝 Herdr Core 的主機上，安裝器會部署檔案。暫時停用時可用 `Ctrl+Shift+L` 選另一個版面。若卸載時正使用本專案的版面，安裝器會先切回 `main`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
 
+使用 `my-herdr-mod` 版面時，Herdr 會在載入版面和每 30 分鐘檢查版本。從 Git checkout 安裝會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」。按「更新」會在執行 Herdr Desktop 的電腦上，於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
+
 `update` 會先執行 `git pull --ff-only`，成功後用更新後的安裝器套用檔案。也可以自己執行 `git pull --ff-only`，再用 `sync` 套用。這兩種方式都適用於已安裝的版面。
 
 ## 設定與資料
