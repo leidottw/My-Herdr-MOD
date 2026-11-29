@@ -1,0 +1,54 @@
+# Herdr Personal Mods
+
+`leidottw-workspace` 是一套可另外啟用的 Herdr Desktop 版面。它包含顯示 HC 終端 ID 的 Agents 清單、有 Tasks 按鈕的分頁列，以及 Codex、Claude Code 和 `agy` 的 Tasks 面板。
+
+## 安裝
+
+在使用 Herdr Desktop 的電腦上，先開過 Herdr 一次，讓它建立內建版面和 mods。macOS 和 Ubuntu 使用 Bash 和 `jq`。Windows 使用內建的 Windows PowerShell 5.1，也可以從 PowerShell 7 執行安裝器。從私人 Git remote clone 這個 repo 後，在 checkout 目錄執行對應平台的指令。 [Herdr Desktop 官方安裝說明](https://github.com/herdrdev/herdr-app#install)
+
+| 操作 | macOS／Ubuntu | Windows PowerShell |
+| --- | --- | --- |
+| 安裝或重新插上 | `bash deploy.sh install` | `.\deploy.ps1 install` |
+| 更新 Git 並部署 | `bash deploy.sh update` | `.\deploy.ps1 update` |
+| 套用目前 checkout | `bash deploy.sh sync` | `.\deploy.ps1 sync` |
+| 查看狀態 | `bash deploy.sh status` | `.\deploy.ps1 status` |
+| 拔除 | `bash deploy.sh uninstall` | `.\deploy.ps1 uninstall` |
+
+Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序使用 `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\deploy.ps1 install`。
+
+在 macOS 或 Ubuntu 可以先以 `jq --version` 確認環境。需要安裝時，macOS 可使用 `brew install jq`，Ubuntu 可使用 `sudo apt install jq`。
+
+安裝後，在 Herdr 用 `Ctrl+Shift+L` 切到 `leidottw-workspace`，或從終端執行 `herdr-app do layout.switch --name leidottw-workspace`。暫時停用時，切回你原本使用的版面即可。要拔除檔案，先切回原版面，再執行 `uninstall`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
+
+`update` 會先執行 `git pull --ff-only`，成功後用更新後的安裝器套用檔案。也可以自己執行 `git pull --ff-only`，再用 `sync` 套用。這兩種方式都適用於已安裝的版面。
+
+## 設定與資料
+
+部署範圍是 `layouts/leidottw-workspace.json` 和 `mods/leidottw-{agents,tabs,tasks}/`，可以與各台電腦的既有版面和設定並存。安裝器在 `.leidottw-herdr-mods/` 記錄所管理的檔案。遇到同名檔案或部署後手動修改的檔案會停止並列出路徑。可以先把想保留的修改複製到 checkout，再處理部署位置的差異。
+
+預設從 `HERDR_APP_HOME`、`XDG_CONFIG_HOME/herdr-app`、使用者家目錄的 `.config/herdr-app` 依序選擇設定位置。若有多套 Herdr 設定，可以執行 `bash deploy.sh --home ~/test-herdr install` 或 `.\deploy.ps1 install -HerdrHome ~/test-herdr` 指定目標。 [Herdr 官方設定路徑說明](https://github.com/herdrdev/herdr-app/blob/master/docs/security.md)
+
+Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 所在電腦上的 Codex 或 Claude Code session。讀取工具在 Windows 使用 PowerShell，在 macOS 和 Ubuntu 使用 Bash 與 `jq`。Windows 的自動配對可使用 session ID，Claude Code 也可透過終端所回報 PID 的 session 記錄配對。如果尚未配對，可在面板按「請 agent 更新任務」。
+
+## 自動同步 Tasks
+
+安裝或同步後，在執行 agent 的電腦上啟用 hook。Windows 執行 `.\deploy.ps1 enable-hooks`。macOS 或 Ubuntu 執行 `bash deploy.sh enable-hooks`。安裝器會為 PATH 中的 Codex、Claude Code 和 Antigravity CLI（`agy`）加入 hook，保留各工具原有的設定。重新開啟或恢復 agent 工作階段後，hook 會在有 `HC_TERMINAL_ID` 的終端生效。Codex 首次需透過 `/hooks` 信任新增的兩個 hook。
+
+如果 agent 都跑在 Ubuntu，只要用該帳號在 Ubuntu 執行一次 `bash deploy.sh install` 和 `bash deploy.sh enable-hooks`。Ubuntu 上的 `hc` 負責終端標籤，Windows 和 Mac 各自安裝版面後即可顯示同一份資料。
+
+從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會移除本專案舊版部署的 Python 腳本，並遷移已登錄的 hook。遷移後 Codex 會要求重新信任新定義。
+
+任務維護的指示會放進啟動時的背景上下文，Tasks 面板關閉時也能同步。Codex 和 Claude Code 使用原生任務清單。`agy` 會在當次會話的 artifacts 目錄維護 `herdr-tasks.json`。hook 會把清單寫到與會話對應的 Herdr 終端標籤。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks) · [Antigravity CLI Hooks](https://antigravity.google/docs/hooks?tab=cli)
+
+`disable-hooks` 可停用這個專案加入的 hook。`uninstall` 也會移除這些 hook。更新 mod 後，已啟用的 hook 會使用部署中的新版腳本。
+
+## 在多台電腦共用
+
+把 `main` 推到你的私人 Git repo。第一台可以執行下列指令，並替換為該私人 repo 的 clone URL。
+
+```sh
+git remote add origin "PRIVATE_REPO_URL"
+git push -u origin main
+```
+
+其他電腦用 `git clone "PRIVATE_REPO_URL"` 取得同一個 repo，再依上面的指令安裝。之後只要把修改 commit、push 到 remote，各台執行 `update` 就能套用。
