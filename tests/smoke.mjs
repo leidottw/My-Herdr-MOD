@@ -139,33 +139,22 @@ try {
     appHome: () => home,
     window: () => ({ platform: windows ? "windows" : "macos" }),
     localStorage: { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value) },
-    readTextFile: async (file) => {
-      try { return fs.readFileSync(file, "utf8"); }
-      catch (e) { console.error("DEBUG readTextFile failed:", file, e.message); throw e; }
-    },
+    readTextFile: async (file) => fs.readFileSync(file, "utf8"),
     exec: async (command, args) => {
       if (command === "/bin/bash" || command === "powershell.exe") {
         commands.push(args);
         return { code: 0 };
       }
       const result = call(command, args, { check: false });
-      if (result.status !== 0 || result.error) {
-        console.error("DEBUG exec non-zero:", command, args, "code:", result.status, "err:", result.error, "stderr:", result.stderr);
-      }
       return { code: result.status, stdout: result.stdout, stderr: result.stderr };
     },
   };
   vm.createContext(sandbox);
   vm.runInContext(source + "\nthis.Updates = Updates; this.findUpdate = findUpdate;", sandbox);
   const cx = { notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
-  const debugSource = JSON.parse(fs.readFileSync(path.join(state, "update-source.json"), "utf8"));
-  console.error("DEBUG state update-source:", debugSource);
-  const debugOffer = await sandbox.findUpdate(debugSource);
-  console.error("DEBUG direct findUpdate:", debugOffer);
   const updates = new sandbox.Updates();
   updates.check(cx);
   await Promise.all(jobs.splice(0));
-  console.error("DEBUG updates.offer:", updates.offer);
   assert.equal(updates.offer?.revision, approved);
   assert.equal(commands.length, 0);
   updates.later(cx);

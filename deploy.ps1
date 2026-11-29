@@ -286,7 +286,8 @@ function Register-UpdateSource([string] $State) {
         } catch {}
     }
     if ($isCheckout) {
-        $releaseRepo = & git -C $PSScriptRoot config --local --default '' --get my-herdr-mod.release-repo
+        $releaseRepo = (& git -C $PSScriptRoot config --local --get my-herdr-mod.release-repo 2>$null)
+        if (-not $releaseRepo -or $LASTEXITCODE -ne 0) { $releaseRepo = '' }
         Write-ConfigObject $file @{checkout = $PSScriptRoot; releaseRepo = [string]$releaseRepo}
     } elseif ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
 }
