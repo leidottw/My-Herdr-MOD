@@ -55,7 +55,7 @@ public class FakeHerdr {
   if (Environment.GetEnvironmentVariable("MY_HERDR_TEST_WINDOW") == "closed") {
    Console.Error.WriteLine("herdr-app: no Herdr window at fixture (os error 2)"); return 2;
   }
-  File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("HERDR_APP_HOME"), "switch.log"), args[3] + "\n");
+  File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("HERDR_APP_HOME"), "switch.log"), args[3] + Environment.NewLine);
   return 0;
  }
 }
