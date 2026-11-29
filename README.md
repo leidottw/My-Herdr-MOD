@@ -4,7 +4,19 @@ My Herdr MOD 為 Herdr Desktop 提供 `my-herdr-mod` 版面。這套版面包含
 
 ## 安裝
 
-在使用 Herdr Desktop 的電腦上，先開過 Herdr 一次，讓它建立內建版面和 mods。macOS 和 Ubuntu 使用 Bash 和 `jq`。Windows 使用內建的 Windows PowerShell 5.1，也可以從 PowerShell 7 執行安裝器。從私人 Git remote clone 這個 repo 後，在 checkout 目錄執行對應平台的指令。 [Herdr Desktop 官方安裝說明](https://github.com/herdrdev/herdr-app#install)
+在使用 Herdr Desktop 的電腦上，先開過 Herdr 一次，讓它建立內建版面和 mods。一行安裝需要 Git，macOS 和 Ubuntu 也需要 Bash 與 `jq`。下列指令在第一個公開 GitHub Release 發布後即可使用。 [Herdr Desktop 官方安裝說明](https://github.com/herdrdev/herdr-app#install)
+
+```sh
+curl -fsSL https://github.com/leidottw/My-Herdr-MOD/releases/latest/download/install.sh | bash
+```
+
+Windows 使用內建的 Windows PowerShell 5.1 或 PowerShell 7。
+
+```powershell
+irm https://github.com/leidottw/My-Herdr-MOD/releases/latest/download/install.ps1 | iex
+```
+
+安裝腳本會在使用者資料目錄建立 Git checkout，供之後更新使用。如果你已經 clone 或解壓縮專案，也可以在專案目錄執行下列指令。
 
 | 操作 | macOS／Ubuntu | Windows PowerShell |
 | --- | --- | --- |
@@ -20,9 +32,9 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 `install` 完成後會切到 `my-herdr-mod`。Herdr 關著時，安裝器會記住這個選擇，下次開啟時套用。在只裝 Herdr Core 的主機上，安裝器會部署檔案。暫時停用時可用 `Ctrl+Shift+L` 選另一個版面。若卸載時正使用本專案的版面，安裝器會先切回 `main`。 [Herdr 官方版面與 mod 指南](https://github.com/herdrdev/herdr-app/blob/master/defaults/AGENTS.md)
 
-使用 `my-herdr-mod` 版面時，Herdr 會在載入版面和每 30 分鐘檢查版本。從 Git checkout 安裝會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」。按「更新」會在執行 Herdr Desktop 的電腦上，於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
+使用 `my-herdr-mod` 版面時，Herdr 會在載入版面和每 30 分鐘檢查版本。一行安裝會檢查 GitHub 最新正式 Release，從 Git checkout 安裝則會檢查該 checkout 追蹤的分支。發現新版時，上方分頁列會顯示「更新」和「稍後」。按「更新」會在執行 Herdr Desktop 的電腦上，於背景套用畫面上偵測到的版本。選「稍後」會暫停提示該版本 24 小時。
 
-`update` 會先執行 `git pull --ff-only`，成功後用更新後的安裝器套用檔案。也可以自己執行 `git pull --ff-only`，再用 `sync` 套用。這兩種方式都適用於已安裝的版面。
+手動更新時，一行安裝的使用者可以重新執行最新 Release 的安裝指令。自行 clone 的使用者可以執行 `update`，安裝器會執行 `git pull --ff-only` 再套用檔案。若直接解壓縮安裝，更新時下載新封存檔並執行 `sync`。
 
 ## 設定與資料
 
@@ -46,11 +58,22 @@ Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 
 
 ## 在多台電腦共用
 
-把 `main` 推到你的私人 Git repo。第一台可以執行下列指令，並替換為該私人 repo 的 clone URL。
+從同一個 GitHub Release 安裝各台電腦的 Herdr Desktop，或從同一個 Git repo clone。若要發行自己的 fork，把 `main` 推到 fork 並依下節發布。第一次設定遠端時，可用 fork 的 clone URL 設定 `origin`。
 
 ```sh
-git remote add origin "PRIVATE_REPO_URL"
+git remote add origin "GIT_REPO_URL"
 git push -u origin main
 ```
 
-其他電腦用 `git clone "PRIVATE_REPO_URL"` 取得同一個 repo，再依上面的指令安裝。之後只要把修改 commit、push 到 remote，各台執行 `update` 就能套用。
+其他電腦可用一行安裝，或用 `git clone "GIT_REPO_URL"` 取得同一個 repo，再依上面的指令安裝。
+
+## 發布到 GitHub
+
+GitHub Actions 會在 Ubuntu、macOS 和 Windows 驗證安裝、版面切換和更新。推送 `v*` 標籤後，三個平台的測試通過才會發布 GitHub Release。 [CI 設定](.github/workflows/ci.yml)
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Release 包含 `install.sh`、`install.ps1`、`my-herdr-mod.tar.gz`、`my-herdr-mod.zip` 和 `SHA256SUMS.txt`。CI 會把發布用的 GitHub repo 網址和該次發布的 Git 提交填進兩個安裝腳本。同一組封存檔可供各平台使用，適合下載後手動部署。
