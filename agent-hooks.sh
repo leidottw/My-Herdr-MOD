@@ -37,12 +37,10 @@ agent_hook_rules() {
     local app=$1 script=$2
     "$jq_bin" -cn --arg app "$app" --arg script "$script" '
         def handler($event):
-            {type: "command", timeout: 10}
-            + if $app == "claude" then {command: "/bin/bash", args: [$script, $app, $event]}
-              else {command: (["/bin/bash", $script, $app, $event] | @sh)} end;
+            {type: "command", timeout: 10, command: (["/bin/bash", $script, $app, $event] | @sh)};
         if $app == "agy" then
             {SessionStart: [handler("start")], PreInvocation: [handler("resume")],
-             PostToolUse: [{matcher: "^(write_to_file|replace_file_content|multi_replace_file_content)$", hooks: [handler("update")]}],
+             PostToolUse: [{matcher: "^(update_steps|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$", hooks: [handler("update")]}],
              Stop: [handler("stop")]}
         else
             {SessionStart: {hooks: [handler("start")]},

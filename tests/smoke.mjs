@@ -141,8 +141,13 @@ try {
   const jobs = [];
   const values = new Map();
   const makeEl = () => {
-    const el = new Proxy({}, {
-      get(_target, prop) {
+    const data = { id: null, children: [] };
+    const el = new Proxy(data, {
+      get(target, prop) {
+        if (prop === "_id") return target.id;
+        if (prop === "_children") return target.children;
+        if (prop === "id") return (value) => { target.id = value; return el; };
+        if (prop === "children") return (items) => { target.children = items; return el; };
         if (prop === "when") return (cond, fn) => { if (cond) fn(el); return el; };
         return () => el;
       },
@@ -189,8 +194,13 @@ try {
   updates.check(cx);
   await Promise.all(jobs.splice(0));
   assert.equal(updates.offer?.revision, approved);
+  assert.equal(updates.renderUpgradeBanner({})?._id, "my-herdr-mod-update");
+  assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
+  assert.equal(updates.renderInstallHint({}, "remote-box"), null);
   assert.equal(commands.length, 0);
   updates.later(cx);
+  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
   updates.check(cx);
   await Promise.all(jobs.splice(0));
   assert.equal(updates.offer, null);
@@ -289,7 +299,11 @@ try {
   assert.ok(!probeCalls.some(entry => entry.on === "remote-box"));
   assert.ok(probeCalls.some(entry => entry.on === "uninstalled-box"));
   assert.equal(updates.offer, null);
-  assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
+  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
+    ["local", "hooks"],
+    ["uninstalled-box", "install"],
+  ]);
 
   machineList = [
     { name: null, layout: "ready" },
@@ -303,28 +317,32 @@ try {
   } else {
     assert.ok(probeCalls.some(entry => entry.on === "remote-box" && entry.command === "/bin/bash"));
   }
-  assert.equal(updates.offer?.machine, "remote-box");
-  assert.equal(updates.offer?.revision, latest);
-  assert.equal(updates.renderUpgradeBanner({}, null), null);
-  assert.equal(updates.renderUpgradeBanner({}, "uninstalled-box"), null);
-  assert.ok(updates.renderUpgradeBanner({}, "remote-box"));
-  assert.equal(updates.renderInstallHint({}, null), null);
-  assert.equal(updates.renderInstallHint({}, "remote-box"), null);
-  assert.ok(updates.renderInstallHint({}, "uninstalled-box"));
-
-  updates.later(cx, null);
-  assert.equal(updates.offer?.machine, "remote-box");
-  updates.later(cx, "remote-box");
   assert.equal(updates.offer, null);
+  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
+    ["local", "hooks"],
+    ["remote-box", "update"],
+    ["uninstalled-box", "install"],
+  ]);
+  assert.equal(updates.installs.find(item => item.machine === "remote-box")?.revision, latest);
+  assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
+  assert.deepEqual(Array.from(updates.renderInstallHint({}, "remote-box")?._children ?? [], item => item._id), ["remote-install-remote-box"]);
+  assert.deepEqual(Array.from(updates.renderInstallHint({}, "uninstalled-box")?._children ?? [], item => item._id), ["remote-install-uninstalled-box"]);
+
+  updates.dismissInstall(cx, "remote-box");
+  assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
+    ["local", "hooks"],
+    ["uninstalled-box", "install"],
+  ]);
   updates.check(cx);
   await Promise.all(jobs.splice(0));
-  assert.equal(updates.offer, null);
+  assert.ok(!updates.installs.some(item => item.machine === "remote-box"));
 
   values.clear();
   updates.check(cx);
   await Promise.all(jobs.splice(0));
-  assert.equal(updates.offer?.machine, "remote-box");
-  assert.equal(updates.offer?.revision, latest);
+  assert.equal(updates.installs.find(item => item.machine === "remote-box")?.mode, "update");
+  assert.equal(updates.installs.find(item => item.machine === "remote-box")?.revision, latest);
 
   const normalExec = sandbox.exec;
   sandbox.exec = async (command, args, options) => {
@@ -334,31 +352,34 @@ try {
     }
     return reply;
   };
-  updates.apply(cx, "remote-box");
+  updates.installRemote(cx, "remote-box");
   await Promise.all(jobs.splice(0));
   sandbox.exec = normalExec;
   assert.equal(deployCalls.length, 1);
   assert.equal(deployCalls[0].on, "remote-box");
   assert.equal(deployCalls[0].timeout, 120000);
   assert.ok(!deployCalls[0].args.includes("--background") && !deployCalls[0].args.includes("-Background"));
-  assert.equal(updates.job, null);
-  assert.equal(updates.failed, true);
-  assert.equal(updates.offer?.error, "fatal: mock update failure");
+  assert.equal(updates.installing.length, 0);
+  const failedRemote = updates.installs.find(item => item.machine === "remote-box");
+  assert.equal(failedRemote?.mode, "update");
+  assert.equal(failedRemote?.failed, true);
+  assert.equal(failedRemote?.error, "fatal: mock update failure");
 
-  updates.apply(cx, "remote-box");
+  updates.installRemote(cx, "remote-box");
   await Promise.all(jobs.splice(0));
   assert.equal(deployCalls.length, 2);
   assert.equal(deployCalls[1].on, "remote-box");
   assert.equal(deployCalls[1].timeout, 120000);
   assert.ok(!deployCalls[1].args.includes("--background") && !deployCalls[1].args.includes("-Background"));
   assert.equal(deployCalls[1].args.at(-1), latest);
-  assert.equal(updates.job, null);
-  assert.equal(updates.offer, null);
+  assert.equal(updates.installing.length, 0);
+  assert.ok(!updates.installs.some(item => item.machine === "remote-box"));
 
   call("git", ["-C", remoteCheckout, "reset", "--quiet", "--hard", latest]);
   updates.syncMachines(cx);
   await Promise.all(jobs.splice(0));
-  assert.deepEqual(Array.from(updates.installs, item => [item.machine, item.mode]), [
+  assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
+    ["local", "hooks"],
     ["remote-box", "hooks"],
     ["uninstalled-box", "install"],
   ]);
@@ -368,6 +389,13 @@ try {
   assert.equal(remoteInstallCalls.length, 1);
   assert.equal(remoteInstallCalls[0].on, "remote-box");
   assert.ok(remoteInstallCalls[0].args.includes("enable-hooks"));
+
+  updates.installRemote(cx, null);
+  await Promise.all(jobs.splice(0));
+  assert.equal(remoteInstallCalls.length, 2);
+  assert.equal(remoteInstallCalls[1].on, null);
+  assert.ok(remoteInstallCalls[1].args.includes("enable-hooks"));
+  fs.writeFileSync(path.join(state, "agent-hooks.json"), JSON.stringify({ codex: {} }));
   assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
 
   fs.writeFileSync(path.join(remoteState, "agent-hooks.json"), JSON.stringify({ codex: {} }));
@@ -383,23 +411,23 @@ try {
   assert.deepEqual(Array.from(updates.installs, item => item.machine), ["uninstalled-box"]);
   updates.installRemote(cx, "uninstalled-box");
   await Promise.all(jobs.splice(0));
-  assert.equal(remoteInstallCalls.length, 2);
-  assert.equal(remoteInstallCalls[1].on, "uninstalled-box");
+  assert.equal(remoteInstallCalls.length, 3);
+  assert.equal(remoteInstallCalls[2].on, "uninstalled-box");
   assert.equal(updates.installing.length, 0);
   assert.equal(updates.installs.length, 0);
   if (process.platform === "win32") {
-    assert.equal(remoteInstallCalls[1].command, "powershell.exe");
-    const decoded = Buffer.from(remoteInstallCalls[1].args.at(-1), "base64").toString("utf16le");
+    assert.equal(remoteInstallCalls[2].command, "powershell.exe");
+    const decoded = Buffer.from(remoteInstallCalls[2].args.at(-1), "base64").toString("utf16le");
     assert.match(decoded, new RegExp(repositoryUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.ok(decoded.includes(approved));
     assert.ok(decoded.includes("MY_HERDR_MOD_ENABLE_HOOKS = '1'"));
   } else {
-    assert.equal(remoteInstallCalls[1].command, "/bin/bash");
-    assert.equal(remoteInstallCalls[1].args[2], "remote-install");
-    assert.equal(remoteInstallCalls[1].args[3], repositoryUrl);
-    assert.equal(remoteInstallCalls[1].args[4], repositoryUrl);
-    assert.equal(remoteInstallCalls[1].args[5], approved);
-    assert.ok(remoteInstallCalls[1].args[6].includes("MY_HERDR_MOD_ENABLE_HOOKS"));
+    assert.equal(remoteInstallCalls[2].command, "/bin/bash");
+    assert.equal(remoteInstallCalls[2].args[2], "remote-install");
+    assert.equal(remoteInstallCalls[2].args[3], repositoryUrl);
+    assert.equal(remoteInstallCalls[2].args[4], repositoryUrl);
+    assert.equal(remoteInstallCalls[2].args[5], approved);
+    assert.ok(remoteInstallCalls[2].args[6].includes("MY_HERDR_MOD_ENABLE_HOOKS"));
   }
 
   const hookRoot = path.join(fixture, "hook sandbox");
@@ -420,16 +448,21 @@ try {
   };
   if (process.platform === "win32") {
     fs.writeFileSync(path.join(bin, "codex.cmd"), "@echo off\r\n");
+    fs.writeFileSync(path.join(bin, "agy.cmd"), "@echo off\r\n");
   } else {
     const fakeLocalBin = path.join(hookRoot, ".local/bin");
     const fakeNvmBin = path.join(hookRoot, ".nvm/versions/node/v24.0.0/bin");
     fs.mkdirSync(fakeLocalBin, { recursive: true });
     fs.mkdirSync(fakeNvmBin, { recursive: true });
     fs.writeFileSync(path.join(fakeLocalBin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(fakeLocalBin, "agy"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     fs.writeFileSync(path.join(fakeNvmBin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const toolDir = cmd => path.dirname(call("/bin/sh", ["-c", `command -v ${cmd}`]).stdout.trim());
     hookEnv.PATH = [...new Set([bin, "/usr/bin", "/bin", toolDir("git"), toolDir("jq")])].join(path.delimiter);
-    if (windows) fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    if (windows) {
+      fs.writeFileSync(path.join(bin, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(bin, "agy"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
   }
   if (windows) {
     call(host, ["-NoProfile", "-NonInteractive", "-Command", "Invoke-Expression ([IO.File]::ReadAllText($env:MY_HERDR_TEST_INSTALLER))"],
@@ -439,14 +472,166 @@ try {
   }
   const hookRegistry = json(path.join(hookHome, ".my-herdr-mod/agent-hooks.json"));
   assert.ok(hookRegistry.codex);
+  assert.ok(hookRegistry.agy);
+  const agyHookConfig = json(path.join(hookRoot, ".gemini/config/hooks.json"));
+  assert.match(agyHookConfig["my-herdr-mod-tasks"].PostToolUse[0].matcher, /update_steps/);
   const codexHookCommand = json(path.join(fakeCodexHome, "hooks.json")).hooks.SessionStart[0].hooks[0].command;
   if (windows) {
     assert.match(Buffer.from(codexHookCommand.split(" ").at(-1), "base64").toString("utf16le"), /sync-tasks/);
   } else {
     assert.ok(hookRegistry.claude);
+    const claudeHooks = json(path.join(fakeClaudeHome, "settings.json")).hooks;
+    const claudeStartHook = claudeHooks.SessionStart.at(-1).hooks[0];
+    assert.equal(claudeStartHook.args, undefined);
+    assert.match(claudeStartHook.command, /sync-tasks\.sh/);
     assert.match(codexHookCommand, /sync-tasks/);
-    assert.match(JSON.stringify(json(path.join(fakeClaudeHome, "settings.json")).hooks), /sync-tasks/);
+    assert.match(JSON.stringify(claudeHooks), /sync-tasks/);
   }
+
+  const fakeHcDir = path.join(hookRoot, "hc-bin");
+  const labelsFile = path.join(hookRoot, "hc-labels.json");
+  const fakeHcJs = path.join(hookRoot, "fake-hc.cjs");
+  fs.mkdirSync(fakeHcDir, { recursive: true });
+  fs.writeFileSync(labelsFile, "{}");
+  fs.writeFileSync(fakeHcJs, `
+    const fs = require("fs");
+    let args = process.argv.slice(2);
+    if (args[0] === "--b64") args = Buffer.from(args[1], "base64").toString("utf8").split("\\0");
+    if (args[0] === "--json") args.shift();
+    const cmd = args.shift();
+    if (args[0] === "--json") args.shift();
+    if (args[0] === "--") args.shift();
+    const labelsFile = process.env.HERDR_TEST_LABELS;
+    const labels = JSON.parse(fs.readFileSync(labelsFile, "utf8"));
+    const tid = args.shift();
+    const current = labels[tid] || {};
+    if (cmd === "get") {
+      process.stdout.write(JSON.stringify({ address: tid, labels: current }) + "\\n");
+    } else if (cmd === "label") {
+      for (const pair of args) {
+        const eq = pair.indexOf("=");
+        if (eq > 0) current[pair.slice(0, eq)] = pair.slice(eq + 1);
+      }
+      labels[tid] = current;
+      fs.writeFileSync(labelsFile, JSON.stringify(labels));
+    }
+  `);
+  if (process.platform === "win32") {
+    call("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Add-Type -TypeDefinition 'using System; using System.Diagnostics; using System.Text; public class Hc { public static int Main(string[] args) { var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\\0", args))); var p = new Process(); p.StartInfo.FileName = Environment.GetEnvironmentVariable("HERDR_TEST_NODE"); p.StartInfo.Arguments = "\\"" + Environment.GetEnvironmentVariable("HERDR_TEST_HC_JS") + "\\" --b64 " + b64; p.StartInfo.UseShellExecute = false; p.Start(); p.WaitForExit(); return p.ExitCode; } }' -OutputAssembly '${path.join(fakeHcDir, "hc.exe").replace(/'/g, "''")}' -OutputType ConsoleApplication`,
+    ]);
+  } else {
+    fs.writeFileSync(
+      path.join(fakeHcDir, "hc"),
+      `#!/bin/sh\nexec "${process.execPath}" "${fakeHcJs}" "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+  const runTaskHook = (agent, event, payload) => {
+    const extraEnv = {
+      ...hookEnv,
+      PATH: [fakeHcDir, hookEnv.PATH || process.env.PATH].join(path.delimiter),
+      HC_TERMINAL_ID: "t99",
+      HERDR_TEST_LABELS: labelsFile,
+      HERDR_TEST_NODE: process.execPath,
+      HERDR_TEST_HC_JS: fakeHcJs,
+    };
+    const reply = windows
+      ? call(host, [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "RemoteSigned",
+          "-File",
+          path.join(hookHome, "mods/my-herdr-mod-tasks/sync-tasks.ps1"),
+          "-Agent",
+          agent,
+          "-Event",
+          event,
+        ], { input: JSON.stringify(payload), extraEnv })
+      : call("/bin/bash", [
+          path.join(hookHome, "mods/my-herdr-mod-tasks/sync-tasks.sh"),
+          agent,
+          event,
+        ], { input: JSON.stringify(payload), extraEnv });
+    return JSON.parse(reply.stdout.trim());
+  };
+
+  fs.writeFileSync(labelsFile, "{}");
+  const agySession = "11111111-1111-4111-8111-111111111111";
+  const agyOut = runTaskHook("agy", "update", {
+    conversationId: agySession,
+    artifactDirectoryPath: hookRoot,
+    toolCall: {
+      name: "update_steps",
+      args: {
+        steps: [
+          { title: "Step 1", status: "done" },
+          { title: "Step 2", status: "in_progress" },
+          { title: "Step 3", status: "pending" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(agyOut, {});
+  let storedLabels = json(labelsFile).t99;
+  assert.equal(storedLabels["herdr.tasks.session"], agySession);
+  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
+    { title: "Step 1", status: "completed" },
+    { title: "Step 2", status: "in_progress" },
+    { title: "Step 3", status: "pending" },
+  ]);
+
+  fs.writeFileSync(labelsFile, "{}");
+  const codexSession = "22222222-2222-4222-8222-222222222222";
+  runTaskHook("codex", "update", {
+    session_id: codexSession,
+    tool_name: "update_plan",
+    tool_input: {
+      plan: [
+        { step: "Read code", status: "completed" },
+        { step: "Patch bug", status: "inProgress" },
+      ],
+    },
+  });
+  storedLabels = json(labelsFile).t99;
+  assert.equal(storedLabels["herdr.tasks.session"], codexSession);
+  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
+    { title: "Read code", status: "completed" },
+    { title: "Patch bug", status: "in_progress" },
+  ]);
+
+  fs.writeFileSync(labelsFile, "{}");
+  const claudeSession = "33333333-3333-4333-8333-333333333333";
+  const claudeStart = runTaskHook("claude", "start", { session_id: claudeSession });
+  assert.match(claudeStart.hookSpecificOutput.additionalContext, /TaskCreate/);
+  assert.match(claudeStart.hookSpecificOutput.additionalContext, /Herdr syncs/);
+  runTaskHook("claude", "update", {
+    session_id: claudeSession,
+    tool_name: "TaskCreate",
+    tool_input: { subject: "Inspect config" },
+  });
+  runTaskHook("claude", "update", {
+    session_id: claudeSession,
+    tool_name: "TaskUpdate",
+    tool_input: { taskId: "1", status: "completed" },
+  });
+  storedLabels = json(labelsFile).t99;
+  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
+    { title: "Inspect config", status: "completed" },
+  ]);
+  runTaskHook("claude", "update", {
+    session_id: claudeSession,
+    tool_name: "TodoWrite",
+    tool_input: { todos: [{ content: "Verify fix", status: "in_progress" }] },
+  });
+  storedLabels = json(labelsFile).t99;
+  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
+    { title: "Verify fix", status: "in_progress" },
+  ]);
 
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {

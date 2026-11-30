@@ -12,21 +12,54 @@ task_labels() {
 }
 
 task_hook_context() {
-    local context tool
-    context='For multi-step work, keep a concise task list up to date as you work. Include relevant completed tasks, and skip the list for simple requests.'
-    if [[ "$1" = agy ]]; then
-        "$jq_bin" -cn --arg context "$context" --arg file "$2" '{injectSteps: [{systemMessage: {systemMessage:
-            ($context + " Store the full list at " + ($file | @json) + " as a JSON array of {title, status} objects. Use pending, in_progress, or completed for status. Rewrite the file when the tasks change, using the file-writing tool with IsArtifact=false. Use [] to clear an obsolete list. Herdr reads the file automatically.")}}]}'
-    else
-        if [[ "$1" = codex ]]; then tool=update_plan; else tool='your native task tools'; fi
-        "$jq_bin" -cn --arg context "$context Use $tool. Herdr syncs it automatically." \
-            '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
-    fi
+    local context
+    case "$1" in
+        agy)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always keep a concise checklist up to date using update_steps as you start and finish each step (include completed steps). Herdr syncs update_steps automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{injectSteps: [{systemMessage: {systemMessage: $context}}]}'
+            ;;
+        codex)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always maintain your plan using update_plan as you start and finish each step (include completed steps). Herdr syncs update_plan automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
+            ;;
+        claude)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always create and maintain your task list using TaskCreate and TaskUpdate (or TodoWrite) as you start and finish each step (include completed steps). Herdr syncs those tools automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
+            ;;
+    esac
+}
+
+claude_task_fallback() {
+    local data=$1 labels=$2
+    "$jq_bin" -cn --argjson data "$data" --argjson labels "$labels" '
+        ($labels."herdr.tasks" // "" | if . == "" then [] else (try fromjson catch []) end | if type == "array" then . else [] end) as $current
+        | ($data.tool_name // "") as $tool
+        | ($data.tool_input // {}) as $input
+        | if $tool == "TaskCreate" then
+            (($input.subject // $input.title // "") | if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $title
+            | ($input.status // "pending" | if type == "string" and length > 0 then . else "pending" end) as $status
+            | if $title == "" then null
+              elif any($current[]; .title == $title) then $current
+              else $current + [{title: $title, status: $status}] end
+          elif $tool == "TaskUpdate" then
+            (($input.subject // "") | if type == "string" then gsub("^\\s+|\\s+$"; "") else "" end) as $subject
+            | (($input.status // "") | if type == "string" then . else "" end) as $status
+            | (($input.taskId // null) | if type == "number" then floor elif type == "string" then (try tonumber catch 0 | floor) else 0 end) as $num
+            | (if $num >= 1 and $num <= ($current | length) then ($num - 1)
+               elif $subject != "" then ([$current | to_entries[] | select(.value.title == $subject) | .key] | first // -1)
+               else -1 end) as $idx
+            | if $idx < 0 then null
+              elif $status == "deleted" then ($current | del(.[$idx]))
+              else ($current | .[$idx] |= (
+                  (if $subject != "" then .title = $subject else . end)
+                  | (if $status != "" then .status = $status else . end)
+              )) end
+          else null end' | task_rows
 }
 
 run_task_hook() {
-    local agent=$1 event=$2 data session file target tasks labels directory
-    data=$("$jq_bin" -cse 'select(length == 1) | .[0] | objects | select(.agent_id | not)' ) || return 1
+    local agent=$1 event=$2 data session file target tasks labels='' directory bound
+    data=$("$jq_bin" -cse 'select(length == 1) | .[0] | objects | select((.agent_id // "") == "")' ) || return 1
     case "$agent" in
         agy)
             session=$("$jq_bin" -r '.conversationId | strings' <<< "$data")
@@ -61,13 +94,25 @@ run_task_hook() {
                 tasks=$("$jq_bin" -c '.tool_input.todos' <<< "$data" | task_rows)
             fi
             if [[ "$tasks" = null ]]; then tasks=$(claude_task_rows "$session"); fi
+            if [[ "$event" = update && "$tasks" = null ]] && \
+                "$jq_bin" -e '.tool_name == "TaskCreate" or .tool_name == "TaskUpdate"' <<< "$data" >/dev/null; then
+                labels=${labels:-$(task_labels)}
+                tasks=$(claude_task_fallback "$data" "$labels")
+            fi
             ;;
         agy)
             if [[ "$event" = update ]]; then
-                target=$("$jq_bin" -r 'select(.error == null or .error == "") | .toolCall.args.TargetFile | strings' <<< "$data")
-                [[ "$target" = "$file" ]] || return 1
+                if "$jq_bin" -e '(.error // "") != ""' <<< "$data" >/dev/null; then return 1; fi
+                if "$jq_bin" -e '.toolCall.name == "update_steps"' <<< "$data" >/dev/null; then
+                    tasks=$("$jq_bin" -c '.toolCall.args.steps' <<< "$data" | task_rows)
+                else
+                    target=$("$jq_bin" -r '(.toolCall.args.Path // .toolCall.args.TargetFile) | strings' <<< "$data")
+                    [[ "$target" = "$file" ]] || return 1
+                    tasks=$(read_task_json "$file" | task_rows)
+                fi
+            else
+                tasks=$(read_task_json "$file" | task_rows)
             fi
-            tasks=$(read_task_json "$file" | task_rows)
             ;;
     esac
     if [[ "$event" = start ]]; then
@@ -75,13 +120,16 @@ run_task_hook() {
             if [[ "$agent" = agy ]]; then tasks='[]'; else tasks=''; fi
         fi
         task_hc label -- "$HC_TERMINAL_ID" "herdr.tasks.session=$session" "herdr.tasks=$tasks" >/dev/null || :
-        task_hook_context "$agent" "$file"
+        task_hook_context "$agent"
         return
     fi
     if [[ -n "$tasks" && "$tasks" != null ]]; then
-        labels=$(task_labels)
-        if "$jq_bin" -e --arg session "$session" --arg tasks "$tasks" \
-            '."herdr.tasks.session" == $session and ."herdr.tasks" != $tasks' <<< "$labels" >/dev/null; then
+        labels=${labels:-$(task_labels)}
+        bound=$("$jq_bin" -r '."herdr.tasks.session" // ""' <<< "$labels")
+        if [[ -z "$bound" ]]; then
+            task_hc label -- "$HC_TERMINAL_ID" "herdr.tasks.session=$session" "herdr.tasks=$tasks" >/dev/null || :
+        elif [[ "$bound" = "$session" ]] && \
+             "$jq_bin" -e --arg tasks "$tasks" '."herdr.tasks" != $tasks' <<< "$labels" >/dev/null; then
             task_hc label -- "$HC_TERMINAL_ID" "herdr.tasks=$tasks" >/dev/null || :
         fi
     fi

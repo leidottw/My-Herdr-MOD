@@ -18,7 +18,10 @@ task_rows_filter='
     else length as $count
     | [ .[] | objects
         | ([.step, .subject, .content, .title] | map(select(type == "string" and length > 0)) | first) as $title
-        | (.status | if . == "inProgress" then "in_progress" else . end) as $status
+        | (.status | if . == "inProgress" then "in_progress"
+                     elif . == "done" or . == "skipped" then "completed"
+                     elif . == "failed" then "pending"
+                     else . end) as $status
         | select($title != null and ($status == "pending" or $status == "in_progress" or $status == "completed"))
         | ($title | gsub("^\\s+|\\s+$"; "")) as $trimmed
         | select($trimmed != "")
@@ -55,8 +58,8 @@ task_process_tree() {
         }'
 }
 
-open_task_sessions() (
-    local pids=$1 prefix=$2 pid fd csv item
+list_open_fds() (
+    local pids=$1 pid fd csv
     [[ -n "$pids" ]] || return 0
     if [[ -d /proc/self/fd ]]; then
         shopt -s nullglob
@@ -70,7 +73,12 @@ open_task_sessions() (
         elif command -v lsof >/dev/null; then
             lsof -nP -a -p "$csv" -Fn 2>/dev/null | sed -n 's/^n\//\//p'
         fi
-    fi | while IFS= read -r item; do
+    fi
+)
+
+open_task_sessions() (
+    local pids=$1 prefix=$2 item
+    list_open_fds "$pids" | while IFS= read -r item; do
         if [[ "$item" = /* && "${item##*/}" = "$prefix"*.jsonl && -f "$item" ]]; then printf '%s\n' "$item"; fi
     done | LC_ALL=C sort -u
 )
@@ -88,11 +96,14 @@ codex_task_plan() {
 }
 
 claude_task_rows() (
-    local config=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"} session=$1 file
-    if [[ -d "$config/tasks/$session" ]]; then
+    local config=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"} session=$1 list_id=${CLAUDE_CODE_TASK_LIST_ID:-} dir='' file
+    if [[ -n "$list_id" && -d "$config/tasks/$list_id" ]]; then dir=$config/tasks/$list_id
+    elif [[ -d "$config/tasks/$session" ]]; then dir=$config/tasks/$session
+    fi
+    if [[ -n "$dir" ]]; then
         shopt -s nullglob
-        for file in "$config/tasks/$session"/[0-9]*.json; do printf '%s\n' "${file##*/}"; done |
-            LC_ALL=C sort -n | while IFS= read -r file; do read_task_json "$config/tasks/$session/$file"; done |
+        for file in "$dir"/[0-9]*.json; do printf '%s\n' "${file##*/}"; done |
+            LC_ALL=C sort -n | while IFS= read -r file; do read_task_json "$dir/$file"; done |
             "$jq_bin" -cs "$task_rows_filter"
     else
         read_task_json "$config/todos/$session-agent-$session.json" | task_rows
@@ -132,6 +143,16 @@ task_snapshot() (
                         files+=("$path")
                     fi
                 done < <(open_task_sessions "$pids" rollout-)
+                if [[ ${#files[@]} -eq 0 ]]; then
+                    while IFS= read -r path; do
+                        if [[ "$path" = */thread-writer-locks/*.lock ]]; then
+                            name=${path##*/}; name=${name%.lock}
+                            if valid_task_session "$name"; then
+                                files+=("$config"/sessions/*/*/*/rollout-*-"$name".jsonl)
+                            fi
+                        fi
+                    done < <(list_open_fds "$pids" | LC_ALL=C sort -u)
+                fi
             fi
             if [[ ${#files[@]} -ne 1 ]]; then task_result unlinked null; return; fi
             task_result Codex "$(codex_task_plan "${files[0]}")"

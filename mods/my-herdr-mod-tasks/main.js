@@ -213,7 +213,7 @@ export default class Tasks extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(target.name))
         .child(div().max_w(140).truncate().text_size(11).text_color(t.muted).tooltip(target.address).child(target.address))));
     const activeMachine = target ? target.machine : focusedMachine();
-    const upgradeBanner = this.updates.renderUpgradeBanner(t, activeMachine);
+    const upgradeBanner = this.updates.renderUpgradeBanner(t);
     const installHint = this.updates.renderInstallHint(t, activeMachine);
     const body = v_flex().id("tasks-scroll").flex_1().min_h(0).px(14).py(10).gap(12).overflow_y_scrollbar();
     if (!items?.length) {

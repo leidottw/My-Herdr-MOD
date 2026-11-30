@@ -255,8 +255,10 @@ export class Updates {
   check(cx) {
     if (this.checking || window()?.visible === false) return;
     const connected = connectedMachines();
-    const activeKeys = new Set([...this.jobs, ...this.offers, ...this.installing, ...this.installs].map(item => item.key));
-    const candidates = [null, ...connected].filter(machine => !activeKeys.has(targetKey(machine)));
+    const localUpdateBusy = this.jobs.length > 0 || this.offers.length > 0;
+    const hookBusyKeys = new Set([...this.installing, ...this.installs].map(item => item.key));
+    const candidates = [null, ...connected].filter(machine =>
+      machine === null ? (!localUpdateBusy || !hookBusyKeys.has("local")) : !hookBusyKeys.has(machine));
     if (!candidates.length) {
       for (const name of connected) this.seenMachines.add(name);
       return;
@@ -278,59 +280,82 @@ export class Updates {
             const target = await this.resolveTarget(machine);
             if (!target) return;
             const source = await (machine ? readSource(target) : getLocalSource());
+            if (!machine) {
+              if (!source) return;
+              if (!localUpdateBusy) {
+                const { checkout } = source;
+                const result = await readUpdateFile(target, "update-status");
+                let handledLocalUpdate = false;
+                if (REVISION.test(result?.revision ?? "") && ["running", "failed"].includes(result.status)) {
+                  const startedMs = 1000 * result.started;
+                  if (result.status === "running" && Date.now() - startedMs < JOB_TIMEOUT) {
+                    foundJobs.set(target.key, {
+                      ...target,
+                      checkout,
+                      revision: result.revision,
+                      since: Math.min(Date.now(), startedMs),
+                      previousStarted: 0,
+                      previousStatus: null,
+                    });
+                    handledLocalUpdate = true;
+                  } else if (!this.deferred(target.key, result.revision)) {
+                    foundOffers.set(target.key, {
+                      ...target,
+                      checkout,
+                      revision: result.revision,
+                      failed: true,
+                      previousStarted: result.started ?? 0,
+                    });
+                    handledLocalUpdate = true;
+                  }
+                }
+                if (!handledLocalUpdate) {
+                  const update = await findUpdate(source, target, releaseCache);
+                  if (update && !this.deferred(target.key, update.revision)) {
+                    foundOffers.set(target.key, {
+                      ...target,
+                      checkout: update.checkout,
+                      revision: update.revision,
+                      failed: false,
+                      previousStarted: result?.revision === update.revision ? (result.started ?? 0) : 0,
+                    });
+                  }
+                }
+              }
+              if (!hookBusyKeys.has("local")) {
+                const hooks = await readUpdateFile(target, "agent-hooks");
+                if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall("local")) {
+                  foundInstalls.set("local", { ...target, checkout: source.checkout, mode: "hooks", failed: false, error: "" });
+                }
+              }
+              return;
+            }
             if (!source) {
-              if (!machine) return;
               const manifest = await readUpdateFile(target, "manifest");
               if (manifest && typeof manifest === "object" && Object.keys(manifest).length > 0) return;
-              if (!this.dismissedInstall(machine) && await getInstallPlan()) {
+              if (!this.dismissedInstall(target.key) && await getInstallPlan()) {
                 foundInstalls.set(target.key, { ...target, mode: "install", failed: false, error: "" });
               }
               return;
             }
             const { checkout } = source;
-            const result = await readUpdateFile(target, "update-status");
-            if (REVISION.test(result?.revision ?? "") && ["running", "failed"].includes(result.status)) {
-              const startedMs = 1000 * result.started;
-              if (result.status === "running" && Date.now() - startedMs < JOB_TIMEOUT) {
-                foundJobs.set(target.key, {
-                  ...target,
-                  checkout,
-                  revision: result.revision,
-                  since: Math.min(Date.now(), startedMs),
-                  previousStarted: 0,
-                  previousStatus: null,
-                });
-                return;
-              }
-              if (!this.deferred(target.key, result.revision)) {
-                foundOffers.set(target.key, {
-                  ...target,
-                  checkout,
-                  revision: result.revision,
-                  failed: true,
-                  previousStarted: result.started ?? 0,
-                });
-                return;
-              }
-            }
             const update = await findUpdate(source, target, releaseCache);
             if (update) {
               if (!this.deferred(target.key, update.revision)) {
-                foundOffers.set(target.key, {
+                foundInstalls.set(target.key, {
                   ...target,
                   checkout: update.checkout,
                   revision: update.revision,
+                  mode: "update",
                   failed: false,
-                  previousStarted: result?.revision === update.revision ? (result.started ?? 0) : 0,
+                  error: "",
                 });
               }
               return;
             }
-            if (machine) {
-              const hooks = await readUpdateFile(target, "agent-hooks");
-              if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall(machine)) {
-                foundInstalls.set(target.key, { ...target, checkout, mode: "hooks", failed: false, error: "" });
-              }
+            const hooks = await readUpdateFile(target, "agent-hooks");
+            if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall(target.key)) {
+              foundInstalls.set(target.key, { ...target, checkout, mode: "hooks", failed: false, error: "" });
             }
           } catch {
             // A check can be retried later if Git, the remote machine, or the network is unavailable.
@@ -347,8 +372,8 @@ export class Updates {
         this.jobs = merge(this.jobs, foundJobs);
         const jobKeys = new Set(this.jobs.map(job => job.key));
         this.offers = merge(this.offers, foundOffers).filter(offer => !jobKeys.has(offer.key));
-        const busyKeys = new Set([...this.jobs, ...this.offers, ...this.installing].map(item => item.key));
-        this.installs = merge(this.installs, foundInstalls).filter(item => !busyKeys.has(item.key));
+        const installingKeys = new Set(this.installing.map(item => item.key));
+        this.installs = merge(this.installs, foundInstalls).filter(item => !installingKeys.has(item.key));
       } finally {
         this.checking = false;
         next.notify();
@@ -364,11 +389,8 @@ export class Updates {
         this.remoteTargets.delete(name);
       }
     }
-    const keptOffers = this.offers.filter(offer => !offer.machine || ready.has(offer.machine));
     const keptInstalls = this.installs.filter(item => !item.machine || ready.has(item.machine));
-    const dropped = keptOffers.length !== this.offers.length || keptInstalls.length !== this.installs.length;
-    if (dropped) {
-      this.offers = keptOffers;
+    if (keptInstalls.length !== this.installs.length) {
       this.installs = keptInstalls;
       cx.notify();
     }
@@ -377,30 +399,43 @@ export class Updates {
     }
   }
 
-  dismissInstall(cx, machine = null) {
-    const targets = machine ? this.installs.filter(item => item.machine === machine) : this.installs;
+  dismissInstall(cx, machine = undefined) {
+    const matches = item => machine === undefined || item.machine === machine;
+    const targets = this.installs.filter(matches);
     if (!targets.length) return;
-    const dismissed = this.readDismissedInstalls();
+    let dismissed;
+    let deferred;
     for (const item of targets) {
-      if (item.machine) dismissed.add(item.machine);
+      if (item.mode === "update" && item.revision) {
+        deferred ??= this.readDeferred();
+        deferred[item.key] = { revision: item.revision, until: Date.now() + DEFER_INTERVAL };
+      } else {
+        dismissed ??= this.readDismissedInstalls();
+        dismissed.add(item.key);
+      }
     }
-    localStorage.setItem("dismissedRemoteInstall", JSON.stringify([...dismissed]));
-    this.installs = machine ? this.installs.filter(item => item.machine !== machine) : [];
+    if (deferred) localStorage.setItem("deferredUpdate", JSON.stringify({ targets: deferred }));
+    if (dismissed) localStorage.setItem("dismissedRemoteInstall", JSON.stringify([...dismissed]));
+    const targetSet = new Set(targets);
+    this.installs = this.installs.filter(item => !targetSet.has(item));
     cx.notify();
   }
 
-  installRemote(cx, machine = null) {
-    const pending = machine ? this.installs.filter(item => item.machine === machine) : this.installs;
+  installRemote(cx, machine = undefined) {
+    const matches = item => machine === undefined || item.machine === machine;
+    const pending = this.installs.filter(matches);
     if (!pending.length) return;
-    if (pending.some(item => this.jobs.some(job => job.key === item.key) || this.installing.some(busy => busy.key === item.key))) return;
-    this.installs = machine ? this.installs.filter(item => item.machine !== machine) : [];
+    if (pending.some(item =>
+      this.installing.some(busy => busy.key === item.key) ||
+      (!item.machine && this.jobs.some(job => job.key === item.key)))) return;
+    const pendingSet = new Set(pending);
+    this.installs = this.installs.filter(item => !pendingSet.has(item));
     this.installing = [...this.installing, ...pending];
     cx.notify();
     cx.spawn(async (next) => {
-      const needsInstallPlan = pending.some(item => item.mode !== "hooks");
+      const needsInstallPlan = pending.some(item => item.mode === "install");
       const plan = needsInstallPlan ? await readInstallPlan(await readSource(localTarget())) : null;
       if (needsInstallPlan && !plan) {
-        const pendingSet = new Set(pending);
         this.installing = this.installing.filter(entry => !pendingSet.has(entry));
         this.installs = [
           ...this.installs,
@@ -413,11 +448,17 @@ export class Updates {
       await Promise.all(pending.map(async (item) => {
         try {
           let result;
+          const options = item.machine ? { on: item.machine } : {};
           if (item.mode === "hooks") {
             const [command, args] = item.platform === "windows"
               ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(item.checkout, "deploy.ps1"), "enable-hooks", "-HerdrHome", item.home]]
               : ["/bin/bash", [joinPath(item.checkout, "deploy.sh"), "--home", item.home, "enable-hooks"]];
-            result = await exec(command, args, { on: item.machine, timeout: 60000 });
+            result = await exec(command, args, { ...options, timeout: 60000 });
+          } else if (item.mode === "update") {
+            const [command, args] = item.platform === "windows"
+              ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(item.checkout, "deploy.ps1"), "update", "-HerdrHome", item.home, "-Revision", item.revision]]
+              : ["/bin/bash", [joinPath(item.checkout, "deploy.sh"), "--home", item.home, "update", "--revision", item.revision]];
+            result = await exec(command, args, { ...options, timeout: 120000 });
           } else if (item.platform === "windows") {
             const script = await readTextFile(joinPath(plan.checkout, "install.ps1"));
             if (!script) throw new Error("找不到 install.ps1");
@@ -431,7 +472,7 @@ export class Updates {
             result = await exec(
               "powershell.exe",
               ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-EncodedCommand", encodePowerShell(bootstrap)],
-              { on: item.machine, timeout: 120000 },
+              { ...options, timeout: 120000 },
             );
           } else {
             const script = await readTextFile(joinPath(plan.checkout, "install.sh"));
@@ -447,13 +488,18 @@ export class Updates {
                 plan.releaseRevision,
                 script,
               ],
-              { on: item.machine, timeout: 120000 },
+              { ...options, timeout: 120000 },
             );
           }
           if (result.code !== 0) {
-            throw new Error(lastOutputLine(result.stderr) || lastOutputLine(result.stdout) || `安裝失敗 (exit ${result.code})`);
+            throw new Error(
+              lastOutputLine(result.stderr) ||
+              lastOutputLine(result.stdout) ||
+              (item.mode === "update" ? `更新失敗 (exit ${result.code})` : `安裝失敗 (exit ${result.code})`),
+            );
           }
           this.installing = this.installing.filter(entry => entry !== item);
+          if (item.mode === "update" && item.machine) this.seenMachines.delete(item.machine);
         } catch (err) {
           this.installing = this.installing.filter(entry => entry !== item);
           const message = err instanceof Error ? err.message : String(err);
@@ -466,57 +512,45 @@ export class Updates {
     });
   }
 
-  later(cx, machine = undefined) {
-    const matches = item => machine === undefined || item.machine === machine;
-    const pending = this.offers.filter(matches);
-    if (!pending.length) return;
+  later(cx) {
+    if (!this.offers.length) return;
     const targets = this.readDeferred();
     const until = Date.now() + DEFER_INTERVAL;
-    for (const offer of pending) {
+    for (const offer of this.offers) {
       targets[offer.key] = { revision: offer.revision, until };
     }
     localStorage.setItem("deferredUpdate", JSON.stringify({ targets }));
-    const pendingSet = new Set(pending);
-    this.offers = this.offers.filter(item => !pendingSet.has(item));
+    this.offers = [];
     cx.notify();
   }
 
-  apply(cx, machine = undefined) {
-    const matches = item => machine === undefined || item.machine === machine;
-    const pending = this.offers.filter(matches);
-    if (!pending.length) return;
-    if (pending.some(offer => this.jobs.some(job => job.key === offer.key))) return;
-    const pendingSet = new Set(pending);
-    this.offers = this.offers.filter(item => !pendingSet.has(item));
+  apply(cx) {
+    if (!this.offers.length || this.jobs.length) return;
+    const pending = this.offers;
+    this.offers = [];
     const startedJobs = pending.map(offer => ({
       ...offer,
-      foreground: Boolean(offer.machine),
       since: Date.now(),
       previousStatus: offer.failed ? "failed" : null,
     }));
-    this.jobs = [...this.jobs, ...startedJobs];
+    this.jobs = startedJobs;
     cx.notify();
     cx.spawn(async (next) => {
       await Promise.all(startedJobs.map(async (job) => {
-        const detached = !job.machine;
         const [command, ...args] = job.platform === "windows"
-          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, ...(detached ? ["-Background"] : []), "-Revision", job.revision]
-          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", ...(detached ? ["--background"] : []), "--revision", job.revision];
+          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, "-Background", "-Revision", job.revision]
+          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", "--background", "--revision", job.revision];
         try {
-          const started = await exec(command, args, job.machine ? { on: job.machine, timeout: 120000 } : { timeout: 15000 });
+          const started = await exec(command, args, { timeout: 15000 });
           if (started.code !== 0) {
             throw new Error(lastOutputLine(started.stderr) || lastOutputLine(started.stdout) || `更新失敗 (exit ${started.code})`);
-          }
-          if (job.foreground) {
-            this.jobs = this.jobs.filter(item => item !== job);
-            if (job.machine) this.seenMachines.delete(job.machine);
           }
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
           if (this.jobs.includes(job)) {
             this.jobs = this.jobs.filter(item => item !== job);
             if (!this.offers.some(item => item.key === job.key)) {
-              this.offers = [...this.offers, { ...job, foreground: false, failed: true, error }];
+              this.offers = [...this.offers, { ...job, failed: true, error }];
             }
           }
         }
@@ -526,8 +560,8 @@ export class Updates {
   }
 
   progress(cx) {
-    const active = this.jobs.filter(job => !job.foreground);
-    if (!active.length || this.polling) return;
+    if (!this.jobs.length || this.polling) return;
+    const active = [...this.jobs];
     this.polling = true;
     cx.spawn(async (next) => {
       try {
@@ -566,21 +600,16 @@ export class Updates {
     });
   }
 
-  renderUpgradeBanner(theme, machine = undefined) {
-    const matches = item => machine === undefined || item.machine === machine;
-    const jobs = this.jobs.filter(matches);
-    const offers = this.offers.filter(matches);
-    if (!jobs.length && !offers.length) return null;
-    const items = jobs.length ? jobs : offers;
-    const names = items.map(item => item.machine ?? "本機");
-    const failed = !jobs.length && offers.some(item => item.failed);
-    const label = jobs.length
+  renderUpgradeBanner(theme) {
+    if (!this.jobs.length && !this.offers.length) return null;
+    const failed = !this.jobs.length && this.failed;
+    const label = this.jobs.length
       ? "正在更新 My Herdr MOD…"
       : failed
         ? "更新失敗"
         : "My Herdr MOD 有新版";
     const error = failed
-      ? (offers.find(item => item.failed && item.error)?.error ?? "")
+      ? (this.offers.find(item => item.failed && item.error)?.error ?? "")
       : "";
     const button = (id, text, onClick) => div().id(id).px(8).py(3).rounded(5).bg(theme.chrome)
       .text_size(11.5).text_color(theme.foreground).cursor_pointer()
@@ -596,40 +625,46 @@ export class Updates {
       .border_color(theme.border)
       .child(h_flex().items_center().justify_between().gap(8)
         .child(div().text_size(12).font_medium().text_color(theme.foreground).child(label))
-        .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).tooltip(names.join("、")).child(names.join("、"))))
+        .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).child("Desktop")))
       .when(Boolean(error), el => el
         .child(div().text_size(11.5).text_color(theme.muted).child(error)))
-      .when(!jobs.length && offers.length > 0, el => el
+      .when(!this.jobs.length && this.offers.length > 0, el => el
         .child(h_flex().gap(6)
-          .child(button("apply-update", failed ? "重試" : "更新", (_event, cx) => this.apply(cx, machine)))
-          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx, machine)))));
+          .child(button("apply-update", failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
+          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx)))));
   }
 
   renderInstallHint(theme, activeMachine = null) {
-    if (!activeMachine) return null;
+    const key = targetKey(activeMachine);
     const all = [
       ...this.installing.map(item => ({ ...item, busy: true })),
       ...this.installs.map(item => ({ ...item, busy: false })),
     ];
-    const entries = all.filter(item => item.machine === activeMachine);
+    const entries = all.filter(item => item.key === key);
     if (!entries.length) return null;
     const button = (id, text, onClick) => div().id(id).px(8).py(4).rounded(5).bg(theme.chrome)
       .text_size(11.5).text_color(theme.foreground).cursor_pointer()
       .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
     return v_flex().gap(8).children(entries.map((entry) => {
-      const name = entry.machine ?? "遠端";
+      const name = entry.machine ?? "本機";
+      const isUpdate = entry.mode === "update";
+      const isHooks = entry.mode === "hooks";
       const title = entry.busy
-        ? entry.mode === "hooks" ? `正在於 ${name} 啟用 Tasks hooks…` : `正在於 ${name} 安裝 My Herdr MOD…`
+        ? isUpdate ? `正在更新 ${name} 的 Tasks hooks…` : isHooks ? `正在於 ${name} 啟用 Tasks hooks…` : `正在於 ${name} 安裝 Tasks hooks…`
         : entry.failed
-          ? entry.mode === "hooks" ? `${name} 啟用 hooks 失敗` : `${name} 安裝失敗`
-          : entry.mode === "hooks" ? `${name} 尚未啟用 Tasks hooks` : `${name} 尚未安裝 My Herdr MOD`;
+          ? isUpdate ? `${name} 更新 hooks 失敗` : isHooks ? `${name} 啟用 hooks 失敗` : `${name} 安裝失敗`
+          : isUpdate ? `${name} 的 Tasks hooks 有新版` : isHooks ? `${name} 尚未啟用 Tasks hooks` : `${name} 尚未安裝 Tasks hooks`;
       const description = entry.failed
-        ? entry.error || "安裝失敗"
-        : entry.mode === "hooks"
-          ? `啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`
-          : `安裝並啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`;
+        ? entry.error || (isUpdate ? "更新失敗" : "安裝失敗")
+        : isUpdate
+          ? `更新後就會套用最新的 ${name} Tasks hooks 與同步腳本。`
+          : isHooks
+            ? `啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`
+            : `安裝並啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`;
+      const primaryLabel = entry.failed ? "重試" : isUpdate ? "更新 hooks" : isHooks ? "啟用 hooks" : "安裝並啟用 hooks";
+      const secondaryLabel = isUpdate ? "稍後" : "略過";
       return v_flex()
-        .id(`remote-install-${name}`)
+        .id(`remote-install-${entry.key}`)
         .p(10)
         .gap(6)
         .rounded(8)
@@ -641,13 +676,13 @@ export class Updates {
         .when(!entry.busy, el => el
           .child(h_flex().gap(6).pt(2)
             .child(button(
-              `install-remote-${name}`,
-              entry.failed ? "重試" : entry.mode === "hooks" ? "啟用 hooks" : "安裝並啟用 hooks",
+              `install-remote-${entry.key}`,
+              primaryLabel,
               (_event, cx) => this.installRemote(cx, entry.machine),
             ))
             .child(button(
-              `dismiss-remote-install-${name}`,
-              "略過",
+              `dismiss-remote-install-${entry.key}`,
+              secondaryLabel,
               (_event, cx) => this.dismissInstall(cx, entry.machine),
             ))));
     }));

@@ -70,9 +70,6 @@ function Get-AgentHookHandler([string] $Agent, [string] $Event, [string] $Script
     $code = "& '" + $Script.Replace("'", "''") + "' -Agent $Agent -Event $Event"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-EncodedCommand', $encoded)
-    if ($Agent -eq 'claude') {
-        return [ordered]@{type = 'command'; timeout = 10; command = 'powershell.exe'; args = $arguments}
-    }
     return [ordered]@{type = 'command'; timeout = 10; command = 'powershell.exe ' + ($arguments -join ' ')}
 }
 
@@ -83,7 +80,7 @@ function Get-AgentHookRules([string] $Agent, [string] $Script) {
         return [ordered]@{
             SessionStart = @($start)
             PreInvocation = @((Get-AgentHookHandler $Agent 'resume' $Script))
-            PostToolUse = @([ordered]@{matcher = '^(write_to_file|replace_file_content|multi_replace_file_content)$'; hooks = @($update)})
+            PostToolUse = @([ordered]@{matcher = '^(update_steps|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$'; hooks = @($update)})
             Stop = @((Get-AgentHookHandler $Agent 'stop' $Script))
         }
     }

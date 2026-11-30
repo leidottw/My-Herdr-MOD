@@ -34,6 +34,9 @@ function ConvertTo-TaskRows($Items) {
             'in_progress' { 'in_progress' }
             'inProgress' { 'in_progress' }
             'completed' { 'completed' }
+            'done' { 'completed' }
+            'skipped' { 'completed' }
+            'failed' { 'pending' }
         }
         if ($status) {
             $title = $title.Trim()
@@ -94,7 +97,8 @@ function Get-TaskSnapshot($Request) {
             $session = (Read-TaskJson (Join-Path $root "sessions/$($Request.pid).json")).sessionId
         }
         if (-not (Test-TaskSession $session)) { return @{source = 'unlinked'; tasks = $null} }
-        $tasks = Join-Path $root "tasks/$session"
+        $listDir = if ($env:CLAUDE_CODE_TASK_LIST_ID) { Join-Path $root "tasks/$($env:CLAUDE_CODE_TASK_LIST_ID)" } else { $null }
+        $tasks = if ($listDir -and [IO.Directory]::Exists($listDir)) { $listDir } else { Join-Path $root "tasks/$session" }
         if ([IO.Directory]::Exists($tasks)) {
             $records = @(Get-ChildItem -LiteralPath $tasks -Filter '*.json' -File |
                 Where-Object { $_.BaseName -match '^[0-9]' } |

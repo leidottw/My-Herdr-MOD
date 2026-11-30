@@ -43,21 +43,76 @@ function Get-TerminalLabels([string] $Terminal) {
     return $info.labels
 }
 
-function Get-HookContext([string] $Agent, [string] $TaskFile) {
-    $context = 'For multi-step work, keep a concise task list up to date as you work. Include relevant completed tasks, and skip the list for simple requests.'
-    if ($Agent -eq 'agy') {
-        $file = ConvertTo-Json -InputObject $TaskFile -Compress
-        $message = "$context Store the full list at $file as a JSON array of {title, status} objects. Use pending, in_progress, or completed for status. Rewrite the file when the tasks change, using the file-writing tool with IsArtifact=false. Use [] to clear an obsolete list. Herdr reads the file automatically."
+function Get-HookContext([string] $Agent) {
+    if ($Agent -ceq 'agy') {
+        $message = "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always keep a concise checklist up to date using update_steps as you start and finish each step (include completed steps). Herdr syncs update_steps automatically. Skip only for trivial single-step replies."
         return @{injectSteps = @(@{systemMessage = @{systemMessage = $message}})}
     }
-    $tool = if ($Agent -eq 'codex') { 'update_plan' } else { 'your native task tools' }
+    $context = if ($Agent -ceq 'codex') {
+        "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always maintain your plan using update_plan as you start and finish each step (include completed steps). Herdr syncs update_plan automatically. Skip only for trivial single-step replies."
+    } else {
+        "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always create and maintain your task list using TaskCreate and TaskUpdate (or TodoWrite) as you start and finish each step (include completed steps). Herdr syncs those tools automatically. Skip only for trivial single-step replies."
+    }
     return @{hookSpecificOutput = @{
         hookEventName = 'SessionStart'
-        additionalContext = "$context Use $tool. Herdr syncs it automatically."
+        additionalContext = $context
     }}
 }
 
-function Get-HookTasks([string] $Agent, [string] $Event, $Data, [string] $Session, [string] $TaskFile) {
+function Get-ClaudeTaskFallback($Data, $Labels) {
+    $current = [Collections.Generic.List[object]]::new()
+    $raw = if ($Labels -and $Labels.'herdr.tasks') { $Labels.'herdr.tasks' } else { '' }
+    if ($raw) {
+        try {
+            $parsed = ConvertFrom-TaskJson $raw
+            if ($parsed -is [array]) {
+                foreach ($item in $parsed) {
+                    if ($null -ne $item) { $current.Add(@{title = $item.title; status = $item.status}) }
+                }
+            }
+        } catch {}
+    }
+    $input = $Data.tool_input
+    if (-not $input) { return $null }
+    if ($Data.tool_name -ceq 'TaskCreate') {
+        $title = $input.subject
+        if (-not $title) { $title = $input.title }
+        if ($title -isnot [string] -or [string]::IsNullOrWhiteSpace($title)) { return $null }
+        $title = $title.Trim()
+        $status = if ($input.status -is [string] -and $input.status) { $input.status } else { 'pending' }
+        $exists = $false
+        foreach ($row in $current) {
+            if ($row.title -ceq $title) { $exists = $true; break }
+        }
+        if (-not $exists) { $current.Add(@{title = $title; status = $status}) }
+        return ,(ConvertTo-TaskRows $current.ToArray())
+    }
+    if ($Data.tool_name -ceq 'TaskUpdate') {
+        $subject = if ($input.subject -is [string]) { $input.subject.Trim() } else { '' }
+        $status = if ($input.status -is [string]) { $input.status } else { '' }
+        $index = -1
+        $parsedId = 0
+        if ($null -ne $input.taskId -and [int]::TryParse("$($input.taskId)", [ref]$parsedId) -and
+            $parsedId -ge 1 -and $parsedId -le $current.Count) {
+            $index = $parsedId - 1
+        } elseif ($subject) {
+            for ($i = 0; $i -lt $current.Count; $i++) {
+                if ($current[$i].title -ceq $subject) { $index = $i; break }
+            }
+        }
+        if ($index -lt 0) { return $null }
+        if ($status -ceq 'deleted') {
+            $current.RemoveAt($index)
+        } else {
+            if ($subject) { $current[$index].title = $subject }
+            if ($status) { $current[$index].status = $status }
+        }
+        return ,(ConvertTo-TaskRows $current.ToArray())
+    }
+    return $null
+}
+
+function Get-HookTasks([string] $Agent, [string] $Event, $Data, [string] $Session, [string] $TaskFile, [string] $Terminal, [ref] $LabelsRef) {
     if ($Agent -eq 'codex') {
         if ($Event -eq 'update') { return ,(ConvertTo-TaskRows $Data.tool_input.plan) }
         return ,(Get-CodexPlan $Data.transcript_path)
@@ -67,11 +122,21 @@ function Get-HookTasks([string] $Agent, [string] $Event, $Data, [string] $Sessio
             $rows = ConvertTo-TaskRows $Data.tool_input.todos
             if ($null -ne $rows) { return ,$rows }
         }
-        return ,(Get-TaskSnapshot @{app = 'claude'; session = $Session}).tasks
+        $rows = (Get-TaskSnapshot @{app = 'claude'; session = $Session}).tasks
+        if ($Event -eq 'update' -and $null -eq $rows -and $Data.tool_name -cin @('TaskCreate', 'TaskUpdate')) {
+            if ($null -eq $LabelsRef.Value) { $LabelsRef.Value = Get-TerminalLabels $Terminal }
+            return ,(Get-ClaudeTaskFallback $Data $LabelsRef.Value)
+        }
+        return ,$rows
     }
     if ($Event -eq 'update') {
-        $target = $Data.toolCall.args.TargetFile
-        if ($Data.error -or $target -isnot [string] -or -not [IO.Path]::IsPathRooted($target) -or
+        if ($Data.error) { return $null }
+        if ($Data.toolCall.name -ceq 'update_steps') {
+            return ,(ConvertTo-TaskRows $Data.toolCall.args.steps)
+        }
+        $target = $Data.toolCall.args.Path
+        if ($target -isnot [string] -or -not $target) { $target = $Data.toolCall.args.TargetFile }
+        if ($target -isnot [string] -or -not [IO.Path]::IsPathRooted($target) -or
             [IO.Path]::GetFullPath($target) -ne [IO.Path]::GetFullPath($TaskFile)) { return $null }
     }
     return ,(ConvertTo-TaskRows (Read-TaskJson $TaskFile))
@@ -86,21 +151,26 @@ function Invoke-TaskHook([string] $Agent, [string] $Event, $Data, [string] $Term
         if (-not $directory -or -not [IO.Path]::IsPathRooted($directory)) { return @{} }
         $taskFile = Join-Path $directory 'herdr-tasks.json'
     }
+    $labels = $null
     if ($Event -eq 'resume') {
-        if ($Data.invocationNum -ne 0 -or (Get-TerminalLabels $Terminal).'herdr.tasks.session' -eq $session) { return @{} }
+        $labels = Get-TerminalLabels $Terminal
+        if ($Data.invocationNum -ne 0 -or $labels.'herdr.tasks.session' -eq $session) { return @{} }
         $Event = 'start'
     }
-    $tasks = Get-HookTasks $Agent $Event $Data $session $taskFile
+    $tasks = Get-HookTasks $Agent $Event $Data $session $taskFile $Terminal ([ref]$labels)
     if ($Event -eq 'start') {
         if ($Agent -eq 'agy' -and $null -eq $tasks) { $tasks = @() }
         $value = if ($null -ne $tasks) { ConvertTo-Json -InputObject $tasks -Depth 6 -Compress } else { '' }
         $null = Invoke-TaskHc @('label', '--', $Terminal, "herdr.tasks.session=$session", "herdr.tasks=$value")
-        return Get-HookContext $Agent $taskFile
+        return Get-HookContext $Agent
     }
     if ($null -ne $tasks) {
         $value = ConvertTo-Json -InputObject $tasks -Depth 6 -Compress
-        $labels = Get-TerminalLabels $Terminal
-        if ($labels.'herdr.tasks.session' -eq $session -and $labels.'herdr.tasks' -cne $value) {
+        if ($null -eq $labels) { $labels = Get-TerminalLabels $Terminal }
+        $bound = $labels.'herdr.tasks.session'
+        if (-not $bound) {
+            $null = Invoke-TaskHc @('label', '--', $Terminal, "herdr.tasks.session=$session", "herdr.tasks=$value")
+        } elseif ($bound -eq $session -and $labels.'herdr.tasks' -cne $value) {
             $null = Invoke-TaskHc @('label', '--', $Terminal, "herdr.tasks=$value")
         }
     }
