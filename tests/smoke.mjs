@@ -215,7 +215,10 @@ try {
   assert.equal(updates.offer?.revision, approved);
   assert.equal(updates.hasUpdate(null), true);
   assert.equal(updates.hasUpdate("remote-box"), true);
-  assert.equal(updates.renderConfigButton({}, null)._textColor, "#facc15");
+  const configBtn = updates.renderConfigButton({}, null);
+  assert.equal(configBtn._textColor, "#facc15");
+  assert.equal(configBtn._children.length, 1);
+  assert.ok(!configBtn._children.includes("Config"));
   assert.equal(updates.renderConfigMenu({}, null), null);
   updates.toggleConfigMenu(cx, true);
   const localMenu = updates.renderConfigMenu({}, null);

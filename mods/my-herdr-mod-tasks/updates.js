@@ -804,32 +804,24 @@ export class Updates {
   renderConfigButton(theme, activeMachine = null) {
     const hasUpdate = this.hasUpdate(activeMachine);
     const yellow = updateYellow(theme);
-    const button = h_flex().id("tasks-config-button").items_center().gap(4).px(7).py(3).rounded(5)
-      .cursor_pointer().text_size(11.5);
+    const iconColor = hasUpdate ? yellow : this.configOpen ? theme.foreground : theme.muted;
+    const bg = hasUpdate
+      ? (this.configOpen ? `${yellow}26` : theme.chrome)
+      : (this.configOpen ? theme.selected : theme.chrome);
+    const button = div().id("tasks-config-button").size(24).flex_none().flex()
+      .items_center().justify_center().rounded(5).bg(bg).text_color(iconColor).cursor_pointer();
     if (hasUpdate) {
       button
-        .bg(`${yellow}26`)
-        .border(1)
-        .border_color(`${yellow}88`)
-        .text_color(yellow)
-        .font_medium()
-        .hover(el => el.bg(`${yellow}38`))
-        .tooltip("有新版更新可供安裝")
-        .child(svg("mods/workspace-chrome/settings.svg").size(12).flex_none().text_color(yellow))
-        .child("Config");
+        .hover(el => el.bg(`${yellow}26`))
+        .tooltip("有新版更新可供安裝");
     } else {
-      const textColor = this.configOpen ? theme.foreground : theme.muted;
       button
-        .bg(this.configOpen ? theme.selected : theme.chrome)
-        .border(1)
-        .border_color(this.configOpen ? theme.border : theme.chrome)
-        .text_color(textColor)
         .hover(el => el.bg(theme.hover).text_color(theme.foreground))
-        .tooltip("設定與更新")
-        .child(svg("mods/workspace-chrome/settings.svg").size(12).flex_none().text_color(textColor))
-        .child("Config");
+        .tooltip("設定與更新");
     }
-    return button.on_click((_event, cx) => this.toggleConfigMenu(cx));
+    return button
+      .child(svg("mods/workspace-chrome/settings.svg").size(14).flex_none().text_color(iconColor))
+      .on_click((_event, cx) => this.toggleConfigMenu(cx));
   }
 
   renderInstallHint(theme, activeMachine = null) {
