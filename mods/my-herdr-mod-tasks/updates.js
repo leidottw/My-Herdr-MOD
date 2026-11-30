@@ -1,4 +1,4 @@
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, exec, machines, readTextFile, window } from "herdr";
 
@@ -18,6 +18,40 @@ function joinPath(base, ...parts) {
 
 function lastOutputLine(text) {
   return (text ?? "").split(/\r?\n/).map(line => line.trim()).filter(Boolean).at(-1) ?? "";
+}
+
+function deployInvocation(target, operation, extras = []) {
+  return target.platform === "windows"
+    ? [
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(target.checkout, "deploy.ps1"), operation, "-HerdrHome", target.home, ...extras],
+    ]
+    : [
+      "/bin/bash",
+      [joinPath(target.checkout, "deploy.sh"), "--home", target.home, operation, ...extras],
+    ];
+}
+
+function hookApps(hooks) {
+  return hooks && typeof hooks === "object" && !Array.isArray(hooks) ? Object.keys(hooks).sort() : [];
+}
+
+function actionButton(theme, id, text, onClick, py = 4) {
+  return div().id(id).px(8).py(py).rounded(5).bg(theme.chrome)
+    .text_size(11.5).text_color(theme.foreground).cursor_pointer()
+    .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
+}
+
+function updateYellow(theme) {
+  return /^#[89a-f]/i.test(theme?.chrome ?? "") ? "#ca8a04" : "#facc15";
+}
+
+function highlightButton(theme, id, text, onClick, py = 3) {
+  const yellow = updateYellow(theme);
+  return div().id(id).px(8).py(py).rounded(5).bg(`${yellow}1f`)
+    .border(1).border_color(`${yellow}66`)
+    .text_size(11.5).font_medium().text_color(yellow).cursor_pointer()
+    .hover(el => el.bg(`${yellow}33`)).on_click(onClick).child(text);
 }
 
 function encodePowerShell(command) {
@@ -186,6 +220,12 @@ export class Updates {
     this.jobs = [];
     this.installs = [];
     this.installing = [];
+    this.managedHooks = new Map();
+    this.localCheckout = null;
+    this.confirmingDesktopUninstall = false;
+    this.uninstallingDesktop = false;
+    this.desktopUninstallError = "";
+    this.configOpen = false;
     this.seenMachines = new Set();
     this.remoteTargets = new Map();
     this.checking = false;
@@ -202,6 +242,23 @@ export class Updates {
 
   get failed() {
     return this.offers.some(item => item.failed);
+  }
+
+  hasUpdate(activeMachine = null) {
+    if (this.offers.length > 0 || this.jobs.length > 0) return true;
+    const key = targetKey(activeMachine);
+    return [...this.installs, ...this.installing].some(item => item.key === key && item.mode === "update");
+  }
+
+  toggleConfigMenu(cx, open = !this.configOpen) {
+    this.configOpen = Boolean(open);
+    if (!this.configOpen) {
+      this.confirmingDesktopUninstall = false;
+      for (const [key, entry] of this.managedHooks) {
+        if (entry.confirming) this.managedHooks.set(key, { ...entry, confirming: false });
+      }
+    }
+    cx.notify();
   }
 
   readDismissedInstalls() {
@@ -258,7 +315,9 @@ export class Updates {
     const localUpdateBusy = this.jobs.length > 0 || this.offers.length > 0;
     const hookBusyKeys = new Set([...this.installing, ...this.installs].map(item => item.key));
     const candidates = [null, ...connected].filter(machine =>
-      machine === null ? (!localUpdateBusy || !hookBusyKeys.has("local")) : !hookBusyKeys.has(machine));
+      machine === null
+        ? (!localUpdateBusy || !hookBusyKeys.has("local") || !this.managedHooks.has("local") || !this.localCheckout)
+        : (!hookBusyKeys.has(machine) || !this.managedHooks.has(machine)));
     if (!candidates.length) {
       for (const name of connected) this.seenMachines.add(name);
       return;
@@ -270,6 +329,8 @@ export class Updates {
         const foundJobs = new Map();
         const foundOffers = new Map();
         const foundInstalls = new Map();
+        const foundManaged = new Map();
+        const clearManaged = new Set();
         let localSourcePromise;
         const getLocalSource = () => (localSourcePromise ??= readSource(localTarget()));
         let installPlanPromise;
@@ -281,7 +342,12 @@ export class Updates {
             if (!target) return;
             const source = await (machine ? readSource(target) : getLocalSource());
             if (!machine) {
-              if (!source) return;
+              if (!source) {
+                this.localCheckout = null;
+                clearManaged.add("local");
+                return;
+              }
+              this.localCheckout = source.checkout;
               if (!localUpdateBusy) {
                 const { checkout } = source;
                 const result = await readUpdateFile(target, "update-status");
@@ -322,40 +388,53 @@ export class Updates {
                   }
                 }
               }
-              if (!hookBusyKeys.has("local")) {
-                const hooks = await readUpdateFile(target, "agent-hooks");
-                if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall("local")) {
-                  foundInstalls.set("local", { ...target, checkout: source.checkout, mode: "hooks", failed: false, error: "" });
+              if (!this.managedHooks.get("local")?.busy) {
+                const apps = hookApps(await readUpdateFile(target, "agent-hooks"));
+                if (apps.length) {
+                  foundManaged.set("local", { ...target, checkout: source.checkout, apps, busy: false, confirming: false, error: "" });
+                } else {
+                  clearManaged.add("local");
+                  if (!hookBusyKeys.has("local") && !this.dismissedInstall("local")) {
+                    foundInstalls.set("local", { ...target, checkout: source.checkout, mode: "hooks", failed: false, error: "" });
+                  }
                 }
               }
               return;
             }
             if (!source) {
+              clearManaged.add(target.key);
               const manifest = await readUpdateFile(target, "manifest");
               if (manifest && typeof manifest === "object" && Object.keys(manifest).length > 0) return;
-              if (!this.dismissedInstall(target.key) && await getInstallPlan()) {
+              if (!hookBusyKeys.has(target.key) && !this.dismissedInstall(target.key) && await getInstallPlan()) {
                 foundInstalls.set(target.key, { ...target, mode: "install", failed: false, error: "" });
               }
               return;
             }
             const { checkout } = source;
-            const update = await findUpdate(source, target, releaseCache);
-            if (update) {
-              if (!this.deferred(target.key, update.revision)) {
-                foundInstalls.set(target.key, {
-                  ...target,
-                  checkout: update.checkout,
-                  revision: update.revision,
-                  mode: "update",
-                  failed: false,
-                  error: "",
-                });
-              }
-              return;
+            const apps = hookApps(await readUpdateFile(target, "agent-hooks"));
+            if (apps.length) {
+              foundManaged.set(target.key, { ...target, checkout, apps, busy: false, confirming: false, error: "" });
+            } else {
+              clearManaged.add(target.key);
             }
-            const hooks = await readUpdateFile(target, "agent-hooks");
-            if ((!hooks || typeof hooks !== "object" || !Object.keys(hooks).length) && !this.dismissedInstall(target.key)) {
-              foundInstalls.set(target.key, { ...target, checkout, mode: "hooks", failed: false, error: "" });
+            if (!hookBusyKeys.has(target.key)) {
+              const update = await findUpdate(source, target, releaseCache);
+              if (update) {
+                if (!this.deferred(target.key, update.revision)) {
+                  foundInstalls.set(target.key, {
+                    ...target,
+                    checkout: update.checkout,
+                    revision: update.revision,
+                    mode: "update",
+                    failed: false,
+                    error: "",
+                  });
+                }
+                return;
+              }
+              if (!apps.length && !this.dismissedInstall(target.key)) {
+                foundInstalls.set(target.key, { ...target, checkout, mode: "hooks", failed: false, error: "" });
+              }
             }
           } catch {
             // A check can be retried later if Git, the remote machine, or the network is unavailable.
@@ -374,6 +453,17 @@ export class Updates {
         this.offers = merge(this.offers, foundOffers).filter(offer => !jobKeys.has(offer.key));
         const installingKeys = new Set(this.installing.map(item => item.key));
         this.installs = merge(this.installs, foundInstalls).filter(item => !installingKeys.has(item.key));
+        for (const key of clearManaged) {
+          if (!this.managedHooks.get(key)?.busy) this.managedHooks.delete(key);
+        }
+        for (const [key, entry] of foundManaged) {
+          const existing = this.managedHooks.get(key);
+          if (existing?.busy || existing?.confirming) {
+            this.managedHooks.set(key, { ...existing, apps: entry.apps, checkout: entry.checkout });
+          } else {
+            this.managedHooks.set(key, entry);
+          }
+        }
       } finally {
         this.checking = false;
         next.notify();
@@ -383,14 +473,16 @@ export class Updates {
 
   syncMachines(cx) {
     const ready = new Set(connectedMachines());
+    let droppedManaged = false;
     for (const name of [...this.seenMachines]) {
       if (!ready.has(name)) {
         this.seenMachines.delete(name);
         this.remoteTargets.delete(name);
+        if (this.managedHooks.delete(name)) droppedManaged = true;
       }
     }
     const keptInstalls = this.installs.filter(item => !item.machine || ready.has(item.machine));
-    if (keptInstalls.length !== this.installs.length) {
+    if (droppedManaged || keptInstalls.length !== this.installs.length) {
       this.installs = keptInstalls;
       cx.notify();
     }
@@ -450,14 +542,14 @@ export class Updates {
           let result;
           const options = item.machine ? { on: item.machine } : {};
           if (item.mode === "hooks") {
-            const [command, args] = item.platform === "windows"
-              ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(item.checkout, "deploy.ps1"), "enable-hooks", "-HerdrHome", item.home]]
-              : ["/bin/bash", [joinPath(item.checkout, "deploy.sh"), "--home", item.home, "enable-hooks"]];
+            const [command, args] = deployInvocation(item, "enable-hooks");
             result = await exec(command, args, { ...options, timeout: 60000 });
           } else if (item.mode === "update") {
-            const [command, args] = item.platform === "windows"
-              ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(item.checkout, "deploy.ps1"), "update", "-HerdrHome", item.home, "-Revision", item.revision]]
-              : ["/bin/bash", [joinPath(item.checkout, "deploy.sh"), "--home", item.home, "update", "--revision", item.revision]];
+            const [command, args] = deployInvocation(
+              item,
+              "update",
+              [item.platform === "windows" ? "-Revision" : "--revision", item.revision],
+            );
             result = await exec(command, args, { ...options, timeout: 120000 });
           } else if (item.platform === "windows") {
             const script = await readTextFile(joinPath(plan.checkout, "install.ps1"));
@@ -499,7 +591,26 @@ export class Updates {
             );
           }
           this.installing = this.installing.filter(entry => entry !== item);
-          if (item.mode === "update" && item.machine) this.seenMachines.delete(item.machine);
+          if (item.mode === "hooks" || item.mode === "install") {
+            const source = item.checkout ? { checkout: item.checkout } : await readSource(item);
+            const apps = hookApps(await readUpdateFile(item, "agent-hooks"));
+            if (source?.checkout && apps.length) {
+              this.managedHooks.set(item.key, {
+                key: item.key,
+                machine: item.machine,
+                home: item.home,
+                platform: item.platform,
+                checkout: source.checkout,
+                apps,
+                busy: false,
+                confirming: false,
+                error: "",
+              });
+            }
+          }
+          if ((item.mode === "update" || item.mode === "install") && item.machine) {
+            this.seenMachines.delete(item.machine);
+          }
         } catch (err) {
           this.installing = this.installing.filter(entry => entry !== item);
           const message = err instanceof Error ? err.message : String(err);
@@ -508,6 +619,94 @@ export class Updates {
           }
         }
       }));
+      next.notify();
+    });
+  }
+
+  confirmUninstall(cx, machine = null, confirming = true) {
+    const entry = this.managedHooks.get(targetKey(machine));
+    if (!entry || entry.busy) return;
+    this.managedHooks.set(entry.key, { ...entry, confirming: Boolean(confirming), error: "" });
+    cx.notify();
+  }
+
+  uninstallHooks(cx, machine = null) {
+    const key = targetKey(machine);
+    const entry = this.managedHooks.get(key);
+    if (!entry || entry.busy) return;
+    if (this.installing.some(item => item.key === key) || (!entry.machine && this.jobs.length)) return;
+    const running = { ...entry, busy: true, confirming: false, error: "" };
+    this.managedHooks.set(key, running);
+    cx.notify();
+    cx.spawn(async (next) => {
+      const operation = entry.machine ? "uninstall" : "disable-hooks";
+      const [command, args] = deployInvocation(entry, operation);
+      const options = entry.machine ? { on: entry.machine, timeout: 60000 } : { timeout: 60000 };
+      try {
+        const result = await exec(command, args, options);
+        if (result.code !== 0) {
+          throw new Error(
+            lastOutputLine(result.stderr) ||
+            lastOutputLine(result.stdout) ||
+            (entry.machine ? `反安裝失敗 (exit ${result.code})` : `停用失敗 (exit ${result.code})`),
+          );
+        }
+        this.managedHooks.delete(key);
+        this.installs = this.installs.filter(item => item.key !== key);
+        if (entry.machine) {
+          this.seenMachines.delete(entry.machine);
+        } else if (!this.dismissedInstall("local")) {
+          this.installs = [
+            {
+              key: entry.key,
+              machine: entry.machine,
+              home: entry.home,
+              platform: entry.platform,
+              checkout: entry.checkout,
+              mode: "hooks",
+              failed: false,
+              error: "",
+            },
+            ...this.installs,
+          ];
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.managedHooks.set(key, { ...entry, busy: false, confirming: false, error: message });
+      }
+      next.notify();
+    });
+  }
+
+  confirmDesktopUninstall(cx, confirming = true) {
+    if (!this.localCheckout || this.uninstallingDesktop) return;
+    this.confirmingDesktopUninstall = Boolean(confirming);
+    this.desktopUninstallError = "";
+    cx.notify();
+  }
+
+  uninstallDesktop(cx) {
+    if (!this.localCheckout || this.uninstallingDesktop || this.jobs.length) return;
+    this.uninstallingDesktop = true;
+    this.confirmingDesktopUninstall = false;
+    this.desktopUninstallError = "";
+    cx.notify();
+    cx.spawn(async (next) => {
+      const target = { ...localTarget(), checkout: this.localCheckout };
+      const [command, args] = deployInvocation(
+        target,
+        "uninstall",
+        [target.platform === "windows" ? "-Background" : "--background"],
+      );
+      try {
+        const result = await exec(command, args, { timeout: 15000 });
+        if (result.code !== 0) {
+          throw new Error(lastOutputLine(result.stderr) || lastOutputLine(result.stdout) || `解除安裝失敗 (exit ${result.code})`);
+        }
+      } catch (err) {
+        this.uninstallingDesktop = false;
+        this.desktopUninstallError = err instanceof Error ? err.message : String(err);
+      }
       next.notify();
     });
   }
@@ -537,9 +736,11 @@ export class Updates {
     cx.notify();
     cx.spawn(async (next) => {
       await Promise.all(startedJobs.map(async (job) => {
-        const [command, ...args] = job.platform === "windows"
-          ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", joinPath(job.checkout, "deploy.ps1"), "update", "-HerdrHome", job.home, "-Background", "-Revision", job.revision]
-          : ["/bin/bash", joinPath(job.checkout, "deploy.sh"), "--home", job.home, "update", "--background", "--revision", job.revision];
+        const [command, args] = deployInvocation(
+          job,
+          "update",
+          job.platform === "windows" ? ["-Background", "-Revision", job.revision] : ["--background", "--revision", job.revision],
+        );
         try {
           const started = await exec(command, args, { timeout: 15000 });
           if (started.code !== 0) {
@@ -600,38 +801,35 @@ export class Updates {
     });
   }
 
-  renderUpgradeBanner(theme) {
-    if (!this.jobs.length && !this.offers.length) return null;
-    const failed = !this.jobs.length && this.failed;
-    const label = this.jobs.length
-      ? "正在更新 My Herdr MOD…"
-      : failed
-        ? "更新失敗"
-        : "My Herdr MOD 有新版";
-    const error = failed
-      ? (this.offers.find(item => item.failed && item.error)?.error ?? "")
-      : "";
-    const button = (id, text, onClick) => div().id(id).px(8).py(3).rounded(5).bg(theme.chrome)
-      .text_size(11.5).text_color(theme.foreground).cursor_pointer()
-      .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
-    return v_flex()
-      .id("my-herdr-mod-update")
-      .flex_none()
-      .px(14)
-      .py(9)
-      .gap(6)
-      .bg(theme.raised)
-      .border_b(1)
-      .border_color(theme.border)
-      .child(h_flex().items_center().justify_between().gap(8)
-        .child(div().text_size(12).font_medium().text_color(theme.foreground).child(label))
-        .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).child("Desktop")))
-      .when(Boolean(error), el => el
-        .child(div().text_size(11.5).text_color(theme.muted).child(error)))
-      .when(!this.jobs.length && this.offers.length > 0, el => el
-        .child(h_flex().gap(6)
-          .child(button("apply-update", failed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
-          .child(button("defer-update", "稍後", (_event, cx) => this.later(cx)))));
+  renderConfigButton(theme, activeMachine = null) {
+    const hasUpdate = this.hasUpdate(activeMachine);
+    const yellow = updateYellow(theme);
+    const button = h_flex().id("tasks-config-button").items_center().gap(4).px(7).py(3).rounded(5)
+      .cursor_pointer().text_size(11.5);
+    if (hasUpdate) {
+      button
+        .bg(`${yellow}26`)
+        .border(1)
+        .border_color(`${yellow}88`)
+        .text_color(yellow)
+        .font_medium()
+        .hover(el => el.bg(`${yellow}38`))
+        .tooltip("有新版更新可供安裝")
+        .child(svg("mods/workspace-chrome/settings.svg").size(12).flex_none().text_color(yellow))
+        .child("Config");
+    } else {
+      const textColor = this.configOpen ? theme.foreground : theme.muted;
+      button
+        .bg(this.configOpen ? theme.selected : theme.chrome)
+        .border(1)
+        .border_color(this.configOpen ? theme.border : theme.chrome)
+        .text_color(textColor)
+        .hover(el => el.bg(theme.hover).text_color(theme.foreground))
+        .tooltip("設定與更新")
+        .child(svg("mods/workspace-chrome/settings.svg").size(12).flex_none().text_color(textColor))
+        .child("Config");
+    }
+    return button.on_click((_event, cx) => this.toggleConfigMenu(cx));
   }
 
   renderInstallHint(theme, activeMachine = null) {
@@ -640,29 +838,22 @@ export class Updates {
       ...this.installing.map(item => ({ ...item, busy: true })),
       ...this.installs.map(item => ({ ...item, busy: false })),
     ];
-    const entries = all.filter(item => item.key === key);
+    const entries = all.filter(item => item.key === key && item.mode !== "update");
     if (!entries.length) return null;
-    const button = (id, text, onClick) => div().id(id).px(8).py(4).rounded(5).bg(theme.chrome)
-      .text_size(11.5).text_color(theme.foreground).cursor_pointer()
-      .hover(el => el.bg(theme.hover)).on_click(onClick).child(text);
     return v_flex().gap(8).children(entries.map((entry) => {
       const name = entry.machine ?? "本機";
-      const isUpdate = entry.mode === "update";
       const isHooks = entry.mode === "hooks";
       const title = entry.busy
-        ? isUpdate ? `正在更新 ${name} 的 Tasks hooks…` : isHooks ? `正在於 ${name} 啟用 Tasks hooks…` : `正在於 ${name} 安裝 Tasks hooks…`
+        ? isHooks ? `正在於 ${name} 啟用 Tasks hooks…` : `正在於 ${name} 安裝 Tasks hooks…`
         : entry.failed
-          ? isUpdate ? `${name} 更新 hooks 失敗` : isHooks ? `${name} 啟用 hooks 失敗` : `${name} 安裝失敗`
-          : isUpdate ? `${name} 的 Tasks hooks 有新版` : isHooks ? `${name} 尚未啟用 Tasks hooks` : `${name} 尚未安裝 Tasks hooks`;
+          ? isHooks ? `${name} 啟用 hooks 失敗` : `${name} 安裝失敗`
+          : isHooks ? `${name} 尚未啟用 Tasks hooks` : `${name} 尚未安裝 Tasks hooks`;
       const description = entry.failed
-        ? entry.error || (isUpdate ? "更新失敗" : "安裝失敗")
-        : isUpdate
-          ? `更新後就會套用最新的 ${name} Tasks hooks 與同步腳本。`
-          : isHooks
-            ? `啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`
-            : `安裝並啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`;
-      const primaryLabel = entry.failed ? "重試" : isUpdate ? "更新 hooks" : isHooks ? "啟用 hooks" : "安裝並啟用 hooks";
-      const secondaryLabel = isUpdate ? "稍後" : "略過";
+        ? entry.error || "安裝失敗"
+        : isHooks
+          ? `啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`
+          : `安裝並啟用 hooks 後，這個側欄就會自動同步 ${name} 上 Codex、Claude Code 與 agy 的任務進度。`;
+      const primaryLabel = entry.failed ? "重試" : isHooks ? "啟用 hooks" : "安裝並啟用 hooks";
       return v_flex()
         .id(`remote-install-${entry.key}`)
         .p(10)
@@ -675,16 +866,174 @@ export class Updates {
         .child(div().text_size(12).text_color(theme.muted).child(description))
         .when(!entry.busy, el => el
           .child(h_flex().gap(6).pt(2)
-            .child(button(
+            .child(actionButton(
+              theme,
               `install-remote-${entry.key}`,
               primaryLabel,
               (_event, cx) => this.installRemote(cx, entry.machine),
             ))
-            .child(button(
+            .child(actionButton(
+              theme,
               `dismiss-remote-install-${entry.key}`,
-              secondaryLabel,
+              "略過",
               (_event, cx) => this.dismissInstall(cx, entry.machine),
             ))));
     }));
+  }
+
+  renderConfigMenu(theme, activeMachine = null) {
+    if (!this.configOpen) return null;
+    const key = targetKey(activeMachine);
+    const hookUpdate = [
+      ...this.installing.map(item => ({ ...item, busy: true })),
+      ...this.installs.map(item => ({ ...item, busy: false })),
+    ].find(item => item.key === key && item.mode === "update") ?? null;
+    const managed = this.managedHooks.get(key) ?? null;
+    const hasDesktopUpdate = this.jobs.length > 0 || this.offers.length > 0;
+    const desktopFailed = !this.jobs.length && this.failed;
+    const desktopError = desktopFailed ? (this.offers.find(item => item.failed && item.error)?.error ?? "") : "";
+    const desktopUpdateLabel = this.jobs.length
+      ? "正在更新 My Herdr MOD…"
+      : desktopFailed
+        ? "更新失敗"
+        : "My Herdr MOD 有新版";
+
+    const menu = v_flex()
+      .id("tasks-config-menu")
+      .flex_none()
+      .mx(10)
+      .mt(8)
+      .p(10)
+      .gap(10)
+      .rounded(8)
+      .bg(theme.popover ?? theme.raised)
+      .border(1)
+      .border_color(theme.border);
+
+    const updateSection = v_flex().gap(8);
+    if (hasDesktopUpdate) {
+      updateSection.child(v_flex().gap(6)
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().text_size(12).font_medium().text_color(theme.foreground).child(desktopUpdateLabel))
+          .child(div().min_w(0).truncate().text_size(11).text_color(theme.muted).child("Desktop")))
+        .when(Boolean(desktopError), el => el
+          .child(div().text_size(11.5).text_color(theme.muted).child(desktopError)))
+        .when(!this.jobs.length && this.offers.length > 0, el => el
+          .child(h_flex().gap(6)
+            .child(highlightButton(theme, "apply-update", desktopFailed ? "重試" : "更新", (_event, cx) => this.apply(cx)))
+            .child(actionButton(theme, "defer-update", "稍後", (_event, cx) => this.later(cx), 3)))));
+    }
+    if (hookUpdate) {
+      const name = hookUpdate.machine ?? "本機";
+      const hookLabel = hookUpdate.busy
+        ? `正在更新 ${name} 的 Tasks hooks…`
+        : hookUpdate.failed
+          ? `${name} 更新 hooks 失敗`
+          : `${name} 的 Tasks hooks 有新版`;
+      updateSection.child(v_flex().gap(6)
+        .when(hasDesktopUpdate, el => el.pt(6).border_t(1).border_color(theme.border))
+        .child(div().text_size(12).font_medium().text_color(theme.foreground).child(hookLabel))
+        .when(Boolean(hookUpdate.failed && hookUpdate.error), el => el
+          .child(div().text_size(11.5).text_color(theme.muted).child(hookUpdate.error)))
+        .when(!hookUpdate.busy, el => el
+          .child(h_flex().gap(6)
+            .child(highlightButton(
+              theme,
+              `install-remote-${hookUpdate.key}`,
+              hookUpdate.failed ? "重試" : "更新 hooks",
+              (_event, cx) => this.installRemote(cx, hookUpdate.machine),
+            ))
+            .child(actionButton(
+              theme,
+              `dismiss-remote-install-${hookUpdate.key}`,
+              "稍後",
+              (_event, cx) => this.dismissInstall(cx, hookUpdate.machine),
+              3,
+            )))));
+    }
+    if (!hasDesktopUpdate && !hookUpdate) {
+      updateSection.child(div().text_size(11.5).text_color(theme.muted).child("目前已是最新版本"));
+    }
+    menu.child(updateSection);
+
+    if (managed) {
+      const name = managed.machine ?? "本機";
+      const appsText = managed.apps.length ? ` (${managed.apps.join(", ")})` : "";
+      const statusLabel = managed.busy
+        ? managed.machine ? `正在反安裝 ${name} hooks…` : "正在停用本機 hooks…"
+        : `${name} · Hooks 已啟用${appsText}`;
+      menu.child(v_flex()
+        .pt(8)
+        .border_t(1)
+        .border_color(theme.border)
+        .gap(6)
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(theme.muted).tooltip(statusLabel).child(statusLabel))
+          .when(!managed.busy && !managed.confirming, el => el
+            .child(actionButton(
+              theme,
+              `uninstall-hooks-${managed.key}`,
+              managed.machine ? "反安裝 hooks" : "停用 hooks",
+              (_event, cx) => this.confirmUninstall(cx, managed.machine, true),
+              3,
+            )))
+          .when(!managed.busy && managed.confirming, el => el
+            .child(h_flex().gap(6)
+              .child(actionButton(
+                theme,
+                `confirm-uninstall-hooks-${managed.key}`,
+                managed.machine ? "確定反安裝" : "確定停用",
+                (_event, cx) => this.uninstallHooks(cx, managed.machine),
+                3,
+              ))
+              .child(actionButton(
+                theme,
+                `cancel-uninstall-hooks-${managed.key}`,
+                "取消",
+                (_event, cx) => this.confirmUninstall(cx, managed.machine, false),
+                3,
+              )))))
+        .when(Boolean(managed.error), el => el
+          .child(div().text_size(11.5).text_color(theme.muted).child(managed.error))));
+    }
+
+    if (this.localCheckout) {
+      const desktopLabel = this.uninstallingDesktop ? "正在解除安裝 Desktop MOD…" : "Desktop MOD";
+      menu.child(v_flex()
+        .pt(8)
+        .border_t(1)
+        .border_color(theme.border)
+        .gap(6)
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(theme.muted).tooltip(desktopLabel).child(desktopLabel))
+          .when(!this.uninstallingDesktop && !this.confirmingDesktopUninstall, el => el
+            .child(actionButton(
+              theme,
+              "uninstall-desktop-mod",
+              "解除安裝 MOD",
+              (_event, cx) => this.confirmDesktopUninstall(cx, true),
+              3,
+            )))
+          .when(!this.uninstallingDesktop && this.confirmingDesktopUninstall, el => el
+            .child(h_flex().gap(6)
+              .child(actionButton(
+                theme,
+                "confirm-uninstall-desktop-mod",
+                "確定解除安裝",
+                (_event, cx) => this.uninstallDesktop(cx),
+                3,
+              ))
+              .child(actionButton(
+                theme,
+                "cancel-uninstall-desktop-mod",
+                "取消",
+                (_event, cx) => this.confirmDesktopUninstall(cx, false),
+                3,
+              )))))
+        .when(Boolean(this.desktopUninstallError), el => el
+          .child(div().text_size(11.5).text_color(theme.muted).child(this.desktopUninstallError))));
+    }
+
+    return menu;
   }
 }

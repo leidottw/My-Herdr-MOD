@@ -433,6 +433,10 @@ if [[ $# -eq 4 && "$1" = update && "$2" = --background && "$3" = --revision ]]; 
     nohup /bin/bash "$repo/deploy.sh" --home "$target" update --revision "$4" </dev/null >/dev/null 2>&1 &
     exit
 fi
+if [[ $# -eq 2 && "$1" = uninstall && "$2" = --background ]]; then
+    nohup /bin/bash "$repo/deploy.sh" --home "$target" uninstall </dev/null >/dev/null 2>&1 &
+    exit
+fi
 if [[ $# -eq 3 && "$1" = update && "$2" = --revision ]]; then
     apply_approved_update "$3"
     exit

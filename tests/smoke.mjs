@@ -136,28 +136,42 @@ try {
   const deployCalls = [];
   const probeCalls = [];
   const remoteInstallCalls = [];
+  const uninstallCalls = [];
   const remoteHomes = new Map();
   let machineList = [{ name: null, layout: "ready" }];
   const jobs = [];
   const values = new Map();
   const makeEl = () => {
-    const data = { id: null, children: [] };
+    const data = { id: null, textColor: null, children: [] };
     const el = new Proxy(data, {
       get(target, prop) {
         if (prop === "_id") return target.id;
+        if (prop === "_textColor") return target.textColor;
         if (prop === "_children") return target.children;
         if (prop === "id") return (value) => { target.id = value; return el; };
-        if (prop === "children") return (items) => { target.children = items; return el; };
+        if (prop === "text_color") return (value) => { target.textColor = value; return el; };
+        if (prop === "child") return (child) => { if (child !== null && child !== undefined) target.children.push(child); return el; };
+        if (prop === "children") return (items) => { target.children.push(...items); return el; };
         if (prop === "when") return (cond, fn) => { if (cond) fn(el); return el; };
         return () => el;
       },
     });
     return el;
   };
+  const findById = (node, id) => {
+    if (!node || typeof node !== "object") return null;
+    if (node._id === id) return node;
+    for (const child of node._children ?? []) {
+      const found = findById(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
   const sandbox = {
     div: makeEl,
     h_flex: makeEl,
     v_flex: makeEl,
+    svg: makeEl,
     appHome: () => home,
     machines: () => machineList,
     window: () => ({ platform: windows ? "windows" : "macos" }),
@@ -172,6 +186,11 @@ try {
       if (command === "powershell.exe" && args.includes("-Command")) {
         probeCalls.push({ command, on: options?.on ?? null });
         return { code: 0, stdout: `${remoteHomes.get(options?.on) ?? ""}\r\n`, stderr: "" };
+      }
+      if ((command === "/bin/bash" || command === "powershell.exe") &&
+          (args.includes("uninstall") || args.includes("disable-hooks"))) {
+        uninstallCalls.push({ command, args, on: options?.on ?? null, timeout: options?.timeout ?? null });
+        return { code: 0, stdout: "", stderr: "" };
       }
       if ((command === "/bin/bash" && ((args[0] === "-c" && args[2] === "remote-install") || args.includes("enable-hooks"))) ||
           (command === "powershell.exe" && (args.includes("-EncodedCommand") || args.includes("enable-hooks")))) {
@@ -194,13 +213,23 @@ try {
   updates.check(cx);
   await Promise.all(jobs.splice(0));
   assert.equal(updates.offer?.revision, approved);
-  assert.equal(updates.renderUpgradeBanner({})?._id, "my-herdr-mod-update");
+  assert.equal(updates.hasUpdate(null), true);
+  assert.equal(updates.hasUpdate("remote-box"), true);
+  assert.equal(updates.renderConfigButton({}, null)._textColor, "#facc15");
+  assert.equal(updates.renderConfigMenu({}, null), null);
+  updates.toggleConfigMenu(cx, true);
+  const localMenu = updates.renderConfigMenu({}, null);
+  assert.equal(localMenu?._id, "tasks-config-menu");
+  assert.equal(findById(localMenu, "apply-update")?._textColor, "#facc15");
   assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
   assert.equal(updates.renderInstallHint({}, "remote-box"), null);
   assert.equal(commands.length, 0);
   updates.later(cx);
-  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.equal(updates.hasUpdate(null), false);
+  assert.notEqual(updates.renderConfigButton({}, null)._textColor, "#facc15");
+  assert.equal(findById(updates.renderConfigMenu({}, null), "apply-update"), null);
   assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
+  updates.toggleConfigMenu(cx, false);
   updates.check(cx);
   await Promise.all(jobs.splice(0));
   assert.equal(updates.offer, null);
@@ -299,7 +328,7 @@ try {
   assert.ok(!probeCalls.some(entry => entry.on === "remote-box"));
   assert.ok(probeCalls.some(entry => entry.on === "uninstalled-box"));
   assert.equal(updates.offer, null);
-  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.equal(updates.hasUpdate(null), false);
   assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
     ["local", "hooks"],
     ["uninstalled-box", "install"],
@@ -318,7 +347,10 @@ try {
     assert.ok(probeCalls.some(entry => entry.on === "remote-box" && entry.command === "/bin/bash"));
   }
   assert.equal(updates.offer, null);
-  assert.equal(updates.renderUpgradeBanner({}), null);
+  assert.equal(updates.hasUpdate(null), false);
+  assert.equal(updates.hasUpdate("remote-box"), true);
+  assert.notEqual(updates.renderConfigButton({}, null)._textColor, "#facc15");
+  assert.equal(updates.renderConfigButton({}, "remote-box")._textColor, "#facc15");
   assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
     ["local", "hooks"],
     ["remote-box", "update"],
@@ -326,8 +358,12 @@ try {
   ]);
   assert.equal(updates.installs.find(item => item.machine === "remote-box")?.revision, latest);
   assert.deepEqual(Array.from(updates.renderInstallHint({}, null)?._children ?? [], item => item._id), ["remote-install-local"]);
-  assert.deepEqual(Array.from(updates.renderInstallHint({}, "remote-box")?._children ?? [], item => item._id), ["remote-install-remote-box"]);
+  assert.equal(updates.renderInstallHint({}, "remote-box"), null);
   assert.deepEqual(Array.from(updates.renderInstallHint({}, "uninstalled-box")?._children ?? [], item => item._id), ["remote-install-uninstalled-box"]);
+  updates.toggleConfigMenu(cx, true);
+  const remoteUpdateMenu = updates.renderConfigMenu({}, "remote-box");
+  assert.equal(findById(remoteUpdateMenu, "install-remote-remote-box")?._textColor, "#facc15");
+  updates.toggleConfigMenu(cx, false);
 
   updates.dismissInstall(cx, "remote-box");
   assert.deepEqual(Array.from(updates.installs, item => [item.key, item.mode]), [
@@ -429,6 +465,70 @@ try {
     assert.equal(remoteInstallCalls[2].args[5], approved);
     assert.ok(remoteInstallCalls[2].args[6].includes("MY_HERDR_MOD_ENABLE_HOOKS"));
   }
+
+  updates.check(cx);
+  await Promise.all(jobs.splice(0));
+  updates.toggleConfigMenu(cx, true);
+  assert.ok(findById(updates.renderConfigMenu({}, "remote-box"), "uninstall-hooks-remote-box"));
+  assert.ok(findById(updates.renderConfigMenu({}, null), "uninstall-hooks-local"));
+  assert.ok(findById(updates.renderConfigMenu({}, "uninstalled-box"), "uninstall-desktop-mod"));
+  assert.equal(findById(updates.renderConfigMenu({}, "uninstalled-box"), "uninstall-hooks-uninstalled-box"), null);
+
+  const execBeforeUninstall = sandbox.exec;
+  sandbox.exec = async (command, args, options) => {
+    const reply = await execBeforeUninstall(command, args, options);
+    if ((command === "/bin/bash" || command === "powershell.exe") && options?.on === "remote-box" && args.includes("uninstall")) {
+      return { code: 1, stdout: "", stderr: "mock uninstall failure\n" };
+    }
+    if ((command === "/bin/bash" || command === "powershell.exe") && !options?.on && args.includes("uninstall")) {
+      return { code: 1, stdout: "", stderr: "mock desktop uninstall failure\n" };
+    }
+    return reply;
+  };
+  updates.confirmUninstall(cx, "remote-box", true);
+  assert.equal(updates.managedHooks.get("remote-box")?.confirming, true);
+  updates.toggleConfigMenu(cx, false);
+  assert.equal(updates.managedHooks.get("remote-box")?.confirming, false);
+  updates.toggleConfigMenu(cx, true);
+  updates.uninstallHooks(cx, "remote-box");
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.managedHooks.get("remote-box")?.error, "mock uninstall failure");
+  assert.equal(updates.managedHooks.get("remote-box")?.busy, false);
+
+  updates.confirmDesktopUninstall(cx, true);
+  assert.equal(updates.confirmingDesktopUninstall, true);
+  updates.uninstallDesktop(cx);
+  await Promise.all(jobs.splice(0));
+  sandbox.exec = execBeforeUninstall;
+  assert.equal(updates.uninstallingDesktop, false);
+  assert.equal(updates.desktopUninstallError, "mock desktop uninstall failure");
+
+  updates.uninstallHooks(cx, "remote-box");
+  await Promise.all(jobs.splice(0));
+  const remoteUninstallCall = uninstallCalls.find(entry => entry.on === "remote-box" && !entry.error && entry.args.includes("uninstall"));
+  assert.ok(remoteUninstallCall);
+  assert.ok(!remoteUninstallCall.args.includes("--background") && !remoteUninstallCall.args.includes("-Background"));
+  assert.equal(updates.managedHooks.has("remote-box"), false);
+  fs.rmSync(path.join(remoteState, "update-source.json"), { force: true });
+  fs.rmSync(path.join(remoteState, "agent-hooks.json"), { force: true });
+  updates.syncMachines(cx);
+  await Promise.all(jobs.splice(0));
+  assert.equal(updates.installs.find(item => item.machine === "remote-box")?.mode, "install");
+
+  updates.uninstallHooks(cx, null);
+  await Promise.all(jobs.splice(0));
+  const localDisableCall = uninstallCalls.find(entry => entry.on === null && entry.args.includes("disable-hooks"));
+  assert.ok(localDisableCall);
+  assert.equal(updates.managedHooks.has("local"), false);
+  assert.equal(updates.installs.find(item => item.key === "local")?.mode, "hooks");
+
+  updates.uninstallDesktop(cx);
+  await Promise.all(jobs.splice(0));
+  const desktopUninstallCall = uninstallCalls.at(-1);
+  assert.equal(desktopUninstallCall.on, null);
+  assert.ok(desktopUninstallCall.args.includes("uninstall"));
+  assert.ok(desktopUninstallCall.args.includes(windows ? "-Background" : "--background"));
+  assert.equal(updates.uninstallingDesktop, true);
 
   const hookRoot = path.join(fixture, "hook sandbox");
   const hookHome = path.join(hookRoot, "app home");
@@ -642,6 +742,37 @@ try {
   assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
     { title: "Verify fix", status: "in_progress" },
   ]);
+
+  if (windows) {
+    call(host, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "RemoteSigned",
+      "-File",
+      path.join(hookCheckout, "deploy.ps1"),
+      "uninstall",
+      "-HerdrHome",
+      hookHome,
+      "-Background",
+    ], { extraEnv: hookEnv });
+  } else {
+    call("/bin/bash", [
+      path.join(hookCheckout, "deploy.sh"),
+      "--home",
+      hookHome,
+      "uninstall",
+      "--background",
+    ], { extraEnv: hookEnv });
+  }
+  const hookLayout = path.join(hookHome, "layouts/my-herdr-mod.json");
+  const hookRegistryFile = path.join(hookHome, ".my-herdr-mod/agent-hooks.json");
+  for (let attempt = 0; attempt < 120; attempt++) {
+    if (!fs.existsSync(hookLayout) && !fs.existsSync(hookRegistryFile)) break;
+    await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  assert.ok(!fs.existsSync(hookLayout));
+  assert.ok(!fs.existsSync(hookRegistryFile));
 
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {

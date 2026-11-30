@@ -436,10 +436,17 @@ try {
     $HerdrHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HerdrHome)
     if ($HerdrHome -eq $PSScriptRoot) { throw 'Use a Herdr app home separate from this Git checkout.' }
     if ($Background) {
-        if ($Command -ne 'update' -or -not $Revision) { throw '-Background requires update and -Revision.' }
         $hostPath = (Get-Process -Id $PID).Path
-        $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" update -HerdrHome `"$HerdrHome`" -Revision $Revision"
-        Start-Process -FilePath $hostPath -ArgumentList $arguments -WindowStyle Hidden
+        if ($Command -eq 'update' -and $Revision) {
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" update -HerdrHome `"$HerdrHome`" -Revision $Revision"
+        } elseif ($Command -eq 'uninstall' -and -not $Revision) {
+            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$PSCommandPath`" uninstall -HerdrHome `"$HerdrHome`""
+        } else {
+            throw '-Background requires update with -Revision, or uninstall.'
+        }
+        $startParams = @{FilePath = $hostPath; ArgumentList = $arguments}
+        if ($env:OS -eq 'Windows_NT') { $startParams.WindowStyle = 'Hidden' }
+        Start-Process @startParams
         return
     }
     if ($Revision) {

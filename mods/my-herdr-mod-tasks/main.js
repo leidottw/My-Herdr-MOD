@@ -166,16 +166,19 @@ export default class Tasks extends View {
       : result?.source === "error" ? "目前無法讀取任務，下次更新時會重試。"
       : !result ? "正在讀取任務…"
       : "這個 agent 目前沒有任務清單。";
+    const activeMachine = target ? target.machine : focusedMachine();
+    const configButton = this.updates.renderConfigButton(t, activeMachine);
+    const configMenu = this.updates.renderConfigMenu(t, activeMachine);
+    const installHint = this.updates.renderInstallHint(t, activeMachine);
     const header = v_flex().px(14).py(11).gap(5).flex_none().border_b(1).border_color(t.border)
       .child(h_flex().items_center().justify_between().gap(8)
-        .child(div().font_semibold().text_color(t.foreground).child("Tasks"))
-        .when(Boolean(items?.length), el => el.child(div().text_size(11).text_color(t.muted).child(`${complete} / ${items.length} 已完成`))))
+        .child(h_flex().items_center().gap(8).min_w(0)
+          .child(div().font_semibold().text_color(t.foreground).child("Tasks"))
+          .when(Boolean(items?.length), el => el.child(div().text_size(11).text_color(t.muted).child(`${complete} / ${items.length} 已完成`))))
+        .child(configButton))
       .when(Boolean(target), el => el.child(h_flex().items_center().gap(8)
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(target.name))
         .child(div().max_w(140).truncate().text_size(11).text_color(t.muted).tooltip(target.address).child(target.address))));
-    const activeMachine = target ? target.machine : focusedMachine();
-    const upgradeBanner = this.updates.renderUpgradeBanner(t);
-    const installHint = this.updates.renderInstallHint(t, activeMachine);
     const body = v_flex().id("tasks-scroll").flex_1().min_h(0).px(14).py(10).gap(12).overflow_y_scrollbar();
     if (!items?.length) {
       body.child(div().text_size(12).text_color(t.muted).child(empty));
@@ -193,8 +196,8 @@ export default class Tasks extends View {
       }
     }
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .when(Boolean(upgradeBanner), el => el.child(upgradeBanner))
       .child(header)
+      .when(Boolean(configMenu), el => el.child(configMenu))
       .child(body);
   }
 }
