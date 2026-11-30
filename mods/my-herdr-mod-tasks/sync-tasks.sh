@@ -116,9 +116,7 @@ run_task_hook() {
             ;;
     esac
     if [[ "$event" = start ]]; then
-        if [[ "$tasks" = null ]]; then
-            if [[ "$agent" = agy ]]; then tasks='[]'; else tasks=''; fi
-        fi
+        if [[ "$tasks" = null ]]; then tasks='[]'; fi
         task_hc label -- "$HC_TERMINAL_ID" "herdr.tasks.session=$session" "herdr.tasks=$tasks" >/dev/null || :
         task_hook_context "$agent"
         return

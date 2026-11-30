@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, appHome, checking, exec, focused, hc, layout, readTextFile, terminals, theme, window } from "herdr";
+import { agents, appHome, checking, exec, focused, layout, readTextFile, terminals, theme, window } from "herdr";
 import { UPDATE_INTERVAL, Updates } from "./updates.js";
 
 const GROUPS = [
@@ -62,20 +62,6 @@ function publishedTasks(value) {
   }
 }
 
-function publishPrompt(address) {
-  const terminalId = address.slice(address.lastIndexOf("/") + 1);
-  const commands = terminalId === address
-    ? `請執行 hc label ${terminalId}。`
-    : `在終端所在的電腦執行 hc label ${terminalId}。若從 Herdr 視窗所在的電腦執行，請用完整位址 ${address}。`;
-  return [
-    "請把目前這項工作的實際任務和進度同步到 Herdr 右側的 Tasks 面板。",
-    `這次選取的 Herdr 終端是 ${address}。${commands}`,
-    "傳入一個 herdr.tasks=<JSON 陣列> 的參數。請依目前 shell 的語法保留 JSON 內的引號。",
-    "每個項目包含 title 和 status，status 使用 pending、in_progress 或 completed。請列出所有仍相關的項目，包含已完成的，並在狀態變更時重新發布完整清單。",
-    `例如：hc label ${terminalId} 'herdr.tasks=[{"title":"檢查現有設定","status":"completed"},{"title":"驗證修改","status":"pending"}]'`,
-  ].join("\n");
-}
-
 function isVisible() {
   if (checking() || window()?.visible === false) return false;
   const root = layout();
@@ -123,7 +109,6 @@ export default class Tasks extends View {
   init(_props, cx) {
     this.result = null;
     this.refreshing = null;
-    this.requests = new Map();
     this.updates = new Updates();
     cx.timer.every(4000, (next) => this.refresh(next));
     if (!checking()) {
@@ -165,31 +150,6 @@ export default class Tasks extends View {
     });
   }
 
-  askAgent(cx, target) {
-    const current = selectedAgent();
-    if (checking() || current?.address !== target.address || current.pid !== target.pid) return;
-    const key = JSON.stringify([target.address, target.pid]);
-    if (this.requests.get(key) === "sending") return;
-    this.requests.set(key, "sending");
-    cx.notify();
-    cx.spawn(async (next) => {
-      let status;
-      try {
-        const response = await hc(["send", "--json", "--", target.address, publishPrompt(target.address)]);
-        if (response.code !== 0) {
-          status = "unconfirmed";
-        } else {
-          const delivery = JSON.parse(response.stdout);
-          status = delivery.sent === false ? "refused" : "sent";
-        }
-      } catch {
-        status = "unconfirmed";
-      }
-      this.requests.set(key, status);
-      next.notify();
-    });
-  }
-
   render(cx) {
     const t = theme();
     const target = selectedAgent();
@@ -200,10 +160,11 @@ export default class Tasks extends View {
     const items = published ?? result?.tasks;
     const complete = items?.filter(task => task.status === "completed").length ?? 0;
     const empty = !target ? "選取一個 agent，就能在這裡查看任務。"
-      : !target.app && !published ? "這個 agent 尚未提供可讀取的任務清單。"
+      : published ? "Hook 已連線同步，目前尚無任務清單。"
+      : !target.app ? "這個 agent 尚未提供可讀取的任務清單。"
       : result?.source === "unlinked" ? "尚未能配對這個 agent 的任務資料。"
       : result?.source === "error" ? "目前無法讀取任務，下次更新時會重試。"
-      : !result && !published ? "正在讀取任務…"
+      : !result ? "正在讀取任務…"
       : "這個 agent 目前沒有任務清單。";
     const header = v_flex().px(14).py(11).gap(5).flex_none().border_b(1).border_color(t.border)
       .child(h_flex().items_center().justify_between().gap(8)
@@ -219,20 +180,6 @@ export default class Tasks extends View {
     if (!items?.length) {
       body.child(div().text_size(12).text_color(t.muted).child(empty));
       if (installHint) body.child(installHint);
-      if (target && (result || !target.app || published)) {
-        const state = this.requests.get(JSON.stringify([target.address, target.pid]));
-        const sending = state === "sending";
-        const message = state === "sent" ? "已送出，等待 agent 發布任務清單。"
-          : state === "refused" ? "Herdr 未送出請求。請確認 agent 可接收訊息後再試。"
-          : state === "unconfirmed" ? "無法確認是否送達。請先查看 agent 的終端再重試。"
-          : "";
-        body.child(div().id("ask-agent-for-tasks").self_start().px(8).py(5).rounded(6)
-          .bg(t.raised).text_color(sending ? t.muted : t.foreground)
-          .when(!sending, el => el.cursor_pointer().hover(style => style.bg(t.hover))
-            .on_click((_event, cx) => this.askAgent(cx, target)))
-          .child(sending ? "正在送出…" : state === "sent" ? "再次請 agent 更新任務" : "請 agent 更新任務"))
-          .when(Boolean(message), el => el.child(div().text_size(12).text_color(t.muted).child(message)));
-      }
     } else {
       if (installHint) body.child(installHint);
       for (const [status, label, icon, color] of GROUPS) {

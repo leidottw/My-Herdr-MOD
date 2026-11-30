@@ -605,10 +605,20 @@ try {
   ]);
 
   fs.writeFileSync(labelsFile, "{}");
+  const codexStart = runTaskHook("codex", "start", { session_id: codexSession, transcript_path: "" });
+  assert.match(codexStart.hookSpecificOutput.additionalContext, /update_plan/);
+  storedLabels = json(labelsFile).t99;
+  assert.equal(storedLabels["herdr.tasks.session"], codexSession);
+  assert.equal(storedLabels["herdr.tasks"], "[]");
+
+  fs.writeFileSync(labelsFile, "{}");
   const claudeSession = "33333333-3333-4333-8333-333333333333";
   const claudeStart = runTaskHook("claude", "start", { session_id: claudeSession });
   assert.match(claudeStart.hookSpecificOutput.additionalContext, /TaskCreate/);
   assert.match(claudeStart.hookSpecificOutput.additionalContext, /Herdr syncs/);
+  storedLabels = json(labelsFile).t99;
+  assert.equal(storedLabels["herdr.tasks.session"], claudeSession);
+  assert.equal(storedLabels["herdr.tasks"], "[]");
   runTaskHook("claude", "update", {
     session_id: claudeSession,
     tool_name: "TaskCreate",

@@ -159,8 +159,8 @@ function Invoke-TaskHook([string] $Agent, [string] $Event, $Data, [string] $Term
     }
     $tasks = Get-HookTasks $Agent $Event $Data $session $taskFile $Terminal ([ref]$labels)
     if ($Event -eq 'start') {
-        if ($Agent -eq 'agy' -and $null -eq $tasks) { $tasks = @() }
-        $value = if ($null -ne $tasks) { ConvertTo-Json -InputObject $tasks -Depth 6 -Compress } else { '' }
+        if ($null -eq $tasks) { $tasks = @() }
+        $value = ConvertTo-Json -InputObject $tasks -Depth 6 -Compress
         $null = Invoke-TaskHc @('label', '--', $Terminal, "herdr.tasks.session=$session", "herdr.tasks=$value")
         return Get-HookContext $Agent
     }

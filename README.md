@@ -42,7 +42,7 @@ Windows 若本機執行原則阻擋由 Git 取得的腳本，可以在新程序�
 
 預設從 `HERDR_APP_HOME`、`XDG_CONFIG_HOME/herdr-app`、使用者家目錄的 `.config/herdr-app` 依序選擇設定位置。若有多套 Herdr 設定，可以執行 `bash deploy.sh --home ~/test-herdr install` 或 `.\deploy.ps1 install -HerdrHome ~/test-herdr` 指定目標。 [Herdr 官方設定路徑說明](https://github.com/herdrdev/herdr-app/blob/master/docs/security.md)
 
-Tasks 可以顯示 agent 發布的 `herdr.tasks` 標籤，或直接讀取 agent 所在電腦上的 Codex 或 Claude Code session。讀取工具在 Windows 使用 PowerShell，在 macOS 和 Ubuntu 使用 Bash 與 `jq`。Windows 的自動配對可使用 session ID，Claude Code 也可透過終端所回報 PID 的 session 記錄配對。如果尚未配對，可在面板按「請 agent 更新任務」。
+Tasks 可以顯示 agent 透過 hook 維護的 `herdr.tasks` 標籤，或直接讀取 agent 所在電腦上的 Codex 或 Claude Code session。讀取工具在 Windows 使用 PowerShell，在 macOS 和 Ubuntu 使用 Bash 與 `jq`。Windows 的自動配對可使用 session ID，Claude Code 也可透過終端所回報 PID 的 session 記錄配對。啟用 hook 後，工作階段一開始就會先把 `herdr.tasks` 初始化為 `[]`，讓 Tasks 側欄能區分「Hook 已連線同步中」與「尚未配對」狀態。
 
 ## 自動同步 Tasks
 
