@@ -47,6 +47,34 @@ function ConvertTo-TaskRows($Items) {
     return ,$rows.ToArray()
 }
 
+function Invoke-TaskHc([string[]] $Arguments) {
+    $hc = Get-Command hc -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $hc) { return $null }
+    $start = [Diagnostics.ProcessStartInfo]::new($hc.Source)
+    # Windows PowerShell's native argument binding drops embedded JSON quotes.
+    $start.Arguments = ($Arguments | ForEach-Object {
+        '"' + ($_ -creplace '(\\*)"', '$1$1\"' -creplace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $null = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(3000)) {
+            $process.Kill()
+            return $null
+        }
+        if ($process.ExitCode -eq 0) { return $output.GetAwaiter().GetResult() }
+        return $null
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Get-CodexPlan([string] $Path) {
     if (-not $Path -or -not [IO.File]::Exists($Path)) { return $null }
     $file = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')

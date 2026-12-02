@@ -85,10 +85,16 @@ function Get-AgentHookRules([string] $Agent, [string] $Script) {
         }
     }
     $matcher = if ($Agent -eq 'codex') { '^update_plan$' } else { '^(TodoWrite|TaskCreate|TaskUpdate)$' }
-    return [ordered]@{
+    $rules = [ordered]@{
         SessionStart = [ordered]@{hooks = @($start)}
         PostToolUse = [ordered]@{matcher = $matcher; hooks = @($update)}
     }
+    if ($Agent -eq 'claude') {
+        # Lets Claude Code run the fallback publisher without a prompt each step.
+        $publisher = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $Script) 'herdr-tasks.ps1'))
+        $rules.allow = "Bash(powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '" + $publisher.Replace("'", "''") + "':*)"
+    }
+    return $rules
 }
 
 function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Before, $After) {
@@ -111,7 +117,7 @@ function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Bef
     if (-not $Settings.Contains('hooks')) { $Settings['hooks'] = [ordered]@{} }
     $hooks = $Settings['hooks']
     if ($hooks -isnot [Collections.IDictionary]) { throw "Expected a hooks object in $Path" }
-    $events = @($Before.Keys) + @($After.Keys) | Where-Object { $_ } | Select-Object -Unique
+    $events = @($Before.Keys) + @($After.Keys) | Where-Object { $_ -and $_ -cne 'allow' } | Select-Object -Unique
     foreach ($event in $events) {
         if ($hooks.Contains($event) -and $hooks[$event] -isnot [array]) { throw "Expected a list of $event hooks in $Path" }
         $oldGroup = if ($Before) { $Before[$event] }
@@ -126,6 +132,23 @@ function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Bef
         if ($groups.Count) { $hooks[$event] = $groups.ToArray() } else { $hooks.Remove($event) }
     }
     if (-not $hooks.Count) { $Settings.Remove('hooks') }
+
+    $oldAllow = if ($Before) { $Before['allow'] }
+    $newAllow = if ($After) { $After['allow'] }
+    if (-not $oldAllow -and -not $newAllow) { return }
+    if (-not $Settings.Contains('permissions')) { $Settings['permissions'] = [ordered]@{} }
+    $permissions = $Settings['permissions']
+    if ($permissions -isnot [Collections.IDictionary] -or
+        ($permissions.Contains('allow') -and $permissions['allow'] -isnot [array])) {
+        throw "Expected a permissions.allow list in $Path"
+    }
+    $allow = [Collections.Generic.List[object]]::new()
+    foreach ($rule in $permissions['allow']) {
+        if ($rule -cne $oldAllow -and $rule -cne $newAllow) { $allow.Add($rule) }
+    }
+    if ($newAllow) { $allow.Add($newAllow) }
+    if ($allow.Count) { $permissions['allow'] = $allow.ToArray() } else { $permissions.Remove('allow') }
+    if (-not $permissions.Count) { $Settings.Remove('permissions') }
 }
 
 function Set-AgentHooks([string] $HerdrHome, [string] $State, [bool] $Enable, [bool] $CheckOnly = $false) {

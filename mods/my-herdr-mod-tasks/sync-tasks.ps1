@@ -7,34 +7,6 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'read-tasks.ps1')
 
-function Invoke-TaskHc([string[]] $Arguments) {
-    $hc = Get-Command hc -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $hc) { return $null }
-    $start = [Diagnostics.ProcessStartInfo]::new($hc.Source)
-    # Windows PowerShell's native argument binding drops embedded JSON quotes.
-    $start.Arguments = ($Arguments | ForEach-Object {
-        '"' + ($_ -creplace '(\\*)"', '$1$1\"' -creplace '(\\+)$', '$1$1') + '"'
-    }) -join ' '
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $process = [Diagnostics.Process]::Start($start)
-    try {
-        $output = $process.StandardOutput.ReadToEndAsync()
-        $null = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(3000)) {
-            $process.Kill()
-            return $null
-        }
-        if ($process.ExitCode -eq 0) { return $output.GetAwaiter().GetResult() }
-        return $null
-    } finally {
-        $process.Dispose()
-    }
-}
-
 function Get-TerminalLabels([string] $Terminal) {
     $report = Invoke-TaskHc @('get', '--json', '--', $Terminal)
     if (-not $report) { return $null }
@@ -44,14 +16,11 @@ function Get-TerminalLabels([string] $Terminal) {
 }
 
 function Get-HookContext([string] $Agent) {
+    $script = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'herdr-tasks.ps1'))
+    $command = "powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '" + $script.Replace("'", "''") + "'"
+    $context = "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, keep a task list up to date as you start and finish each step (include completed steps). If you have a built-in task or plan tool (such as update_plan, update_steps, TaskCreate/TaskUpdate, or TodoWrite), use it; Herdr syncs it automatically. Otherwise, after each change run ``$command`` with the whole list as a JSON array on stdin, for example [{`"title`":`"Read code`",`"status`":`"completed`"},{`"title`":`"Fix bug`",`"status`":`"in_progress`"}] (status is pending, in_progress, or completed). Skip only for trivial single-step replies."
     if ($Agent -ceq 'agy') {
-        $message = "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always keep a concise checklist up to date using update_steps as you start and finish each step (include completed steps). Herdr syncs update_steps automatically. Skip only for trivial single-step replies."
-        return @{injectSteps = @(@{systemMessage = @{systemMessage = $message}})}
-    }
-    $context = if ($Agent -ceq 'codex') {
-        "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always maintain your plan using update_plan as you start and finish each step (include completed steps). Herdr syncs update_plan automatically. Skip only for trivial single-step replies."
-    } else {
-        "IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, always create and maintain your task list using TaskCreate and TaskUpdate (or TodoWrite) as you start and finish each step (include completed steps). Herdr syncs those tools automatically. Skip only for trivial single-step replies."
+        return @{injectSteps = @(@{systemMessage = @{systemMessage = $context}})}
     }
     return @{hookSpecificOutput = @{
         hookEventName = 'SessionStart'

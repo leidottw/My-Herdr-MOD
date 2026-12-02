@@ -589,6 +589,9 @@ try {
     assert.match(claudeStartHook.command, /sync-tasks\.sh/);
     assert.match(codexHookCommand, /sync-tasks/);
     assert.match(JSON.stringify(claudeHooks), /sync-tasks/);
+    const claudeAllow = json(path.join(fakeClaudeHome, "settings.json")).permissions.allow;
+    assert.equal(claudeAllow.length, 1);
+    assert.match(claudeAllow[0], /^Bash\(bash '.*herdr-tasks\.sh':\*\)$/);
   }
 
   const fakeHcDir = path.join(hookRoot, "hc-bin");
@@ -662,6 +665,21 @@ try {
         ], { input: JSON.stringify(payload), extraEnv });
     return JSON.parse(reply.stdout.trim());
   };
+  const runPublisher = (input, check = true) => call(windows ? host : "/bin/bash", windows
+    ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
+        path.join(hookHome, "mods/my-herdr-mod-tasks/herdr-tasks.ps1")]
+    : [path.join(hookHome, "mods/my-herdr-mod-tasks/herdr-tasks.sh")], {
+    input,
+    check,
+    extraEnv: {
+      ...hookEnv,
+      PATH: [fakeHcDir, hookEnv.PATH || process.env.PATH].join(path.delimiter),
+      HC_TERMINAL_ID: "t99",
+      HERDR_TEST_LABELS: labelsFile,
+      HERDR_TEST_NODE: process.execPath,
+      HERDR_TEST_HC_JS: fakeHcJs,
+    },
+  });
 
   fs.writeFileSync(labelsFile, "{}");
   const agySession = "11111111-1111-4111-8111-111111111111";
@@ -746,6 +764,23 @@ try {
     { title: "Verify fix", status: "in_progress" },
   ]);
 
+  assert.match(claudeStart.hookSpecificOutput.additionalContext, /herdr-tasks\.(sh|ps1)/);
+  if (!windows) {
+    const allowed = json(path.join(fakeClaudeHome, "settings.json")).permissions.allow[0].slice(5, -3);
+    assert.ok(claudeStart.hookSpecificOutput.additionalContext.includes("`" + allowed + "`"));
+  }
+  assert.match(runPublisher(JSON.stringify([
+    { title: "Plan it", status: "completed" },
+    { title: "Ship it", status: "in_progress" },
+  ])).stdout, /2 tasks/);
+  storedLabels = json(labelsFile).t99;
+  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
+    { title: "Plan it", status: "completed" },
+    { title: "Ship it", status: "in_progress" },
+  ]);
+  assert.notEqual(runPublisher("not json", false).status, 0);
+  assert.deepEqual(JSON.parse(json(labelsFile).t99["herdr.tasks"]).length, 2);
+
   if (windows) {
     call(host, [
       "-NoProfile",
@@ -776,6 +811,7 @@ try {
   }
   assert.ok(!fs.existsSync(hookLayout));
   assert.ok(!fs.existsSync(hookRegistryFile));
+  if (!windows) assert.equal(json(path.join(fakeClaudeHome, "settings.json")).permissions, undefined);
 
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {

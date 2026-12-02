@@ -31,6 +31,12 @@ task_rows_filter='
 
 task_rows() { "$jq_bin" -c "$task_rows_filter"; }
 
+task_hc() {
+    local bin
+    bin=$(command -v hc) || bin="$HOME/.local/bin/hc"
+    if command -v timeout >/dev/null; then timeout 3 "$bin" "$@"; else "$bin" "$@"; fi
+}
+
 read_task_json() {
     if [[ -f "$1" ]]; then
         "$jq_bin" -cs 'if length == 1 then .[0] else null end' "$1" 2>/dev/null && return

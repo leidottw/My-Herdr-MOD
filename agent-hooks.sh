@@ -46,6 +46,8 @@ agent_hook_rules() {
             {SessionStart: {hooks: [handler("start")]},
              PostToolUse: {matcher: (if $app == "codex" then "^update_plan$" else "^(TodoWrite|TaskCreate|TaskUpdate)$" end),
                            hooks: [handler("update")]}}
+            # Lets Claude Code run the fallback publisher without a prompt each step.
+            + if $app == "claude" then {allow: ("Bash(" + ("bash " + ($script | sub("/[^/]*$"; "/herdr-tasks.sh") | @sh)) + ":*)")} else {} end
         end'
 }
 
@@ -65,7 +67,7 @@ adjust_agent_settings() {
         else
              (if has("hooks") then .hooks else {} end) as $original
              | if ($original | type) != "object" then error("Expected a hooks object") else .hooks = $original end
-             | reduce ((($before // {}) + ($after // {})) | keys[]) as $event (. ;
+             | reduce ((($before // {}) + ($after // {})) | keys[] | select(. != "allow")) as $event (. ;
                  (if .hooks | has($event) then .hooks[$event] else [] end) as $groups
                  | if ($groups | type) != "array" then error("Expected a list of " + $event + " hooks") else . end
                  | ($groups | map(select(($before[$event] == null or . != $before[$event]) and
@@ -73,6 +75,16 @@ adjust_agent_settings() {
                  | (if $after[$event] == null then $remaining else $remaining + [$after[$event]] end) as $newGroups
                  | if $newGroups == [] then del(.hooks[$event]) else .hooks[$event] = $newGroups end)
              | if .hooks == {} then del(.hooks) else . end
+             | ($before.allow // null) as $oldAllow | ($after.allow // null) as $newAllow
+             | if $oldAllow == null and $newAllow == null then . else
+                 (if has("permissions") then .permissions else {} end) as $permissions
+                 | if ($permissions | type) != "object" or (($permissions.allow // []) | type) != "array"
+                   then error("Expected a permissions.allow list") else . end
+                 | (($permissions.allow // []) | map(select(. != $oldAllow and . != $newAllow))
+                    + (if $newAllow == null then [] else [$newAllow] end)) as $allow
+                 | .permissions = ($permissions | if $allow == [] then del(.allow) else .allow = $allow end)
+                 | if .permissions == {} then del(.permissions) else . end
+               end
         end' <<< "$config"
 }
 

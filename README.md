@@ -52,7 +52,7 @@ Tasks 可以顯示 agent 透過 hook 維護的 `herdr.tasks` 標籤，或直接�
 
 從舊版升級時先用 `git pull --ff-only` 取得新版，再用對應平台的 `sync`。`sync` 會遷移版面檔、mod 目錄和已登錄的 hooks。若原本正在用舊版面，會自動切到 `my-herdr-mod`。遷移後 Codex 會要求重新信任新定義。
 
-任務維護的指示會放進啟動時的背景上下文，Tasks 面板關閉時也能同步。Codex 和 Claude Code 使用原生任務清單。`agy` 會在當次會話的 artifacts 目錄維護 `herdr-tasks.json`。hook 會把清單寫到與會話對應的 Herdr 終端標籤。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks) · [Antigravity CLI Hooks](https://antigravity.google/docs/hooks?tab=cli)
+任務維護的指示會放進啟動時的背景上下文，Tasks 面板關閉時也能同步。Codex 和 Claude Code 使用原生任務清單。`agy` 會在當次會話的 artifacts 目錄維護 `herdr-tasks.json`。hook 會把清單寫到與會話對應的 Herdr 終端標籤。若 agent 沒有內建的任務工具（例如部分版本的 Claude Code），指示會改請它把整份清單以 JSON 陣列從 stdin 傳給 `herdr-tasks.sh`（Windows 為 `herdr-tasks.ps1`），由腳本直接寫入標籤；啟用 hooks 時會在 Claude Code 的 `permissions.allow` 加入這支腳本，停用時一併移除。 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hooks](https://code.claude.com/docs/en/hooks) · [Antigravity CLI Hooks](https://antigravity.google/docs/hooks?tab=cli)
 
 `disable-hooks` 可停用這個專案加入的 hook。`uninstall` 也會移除這些 hook。更新 mod 後，已啟用的 hook 會使用部署中的新版腳本。在 Herdr Desktop 的 **Tasks 側欄標題列最右側 `Config` 下拉選單**也提供附帶二次確認的操作按鈕：目前 focus 的遠端 `herdr-core` 主機已啟用 hooks 時會顯示 **「反安裝 hooks」**（完整移除遠端部署與 hooks），本機已啟用 hooks 時會顯示 **「停用 hooks」**（僅停用本機 hooks、保留 Desktop 版面），並另有 **「解除安裝 MOD」** 可直接將 Herdr Desktop 切回預設 `main` 版面並完整移除本機部署與 hooks。
 
