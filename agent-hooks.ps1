@@ -90,9 +90,8 @@ function Get-AgentHookRules([string] $Agent, [string] $Script) {
         PostToolUse = [ordered]@{matcher = $matcher; hooks = @($update)}
     }
     if ($Agent -eq 'claude') {
-        # Lets Claude Code run the fallback publisher without a prompt each step.
-        $publisher = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $Script) 'herdr-tasks.ps1'))
-        $rules.allow = "Bash(powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File '" + $publisher.Replace("'", "''") + "':*)"
+        # Ensures built-in task tools remain exposed on newer Claude Code models.
+        $rules.env = [ordered]@{CLAUDE_CODE_ENABLE_TODO_TOOLS = '1'}
     }
     return $rules
 }
@@ -117,7 +116,7 @@ function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Bef
     if (-not $Settings.Contains('hooks')) { $Settings['hooks'] = [ordered]@{} }
     $hooks = $Settings['hooks']
     if ($hooks -isnot [Collections.IDictionary]) { throw "Expected a hooks object in $Path" }
-    $events = @($Before.Keys) + @($After.Keys) | Where-Object { $_ -and $_ -cne 'allow' } | Select-Object -Unique
+    $events = @($Before.Keys) + @($After.Keys) | Where-Object { $_ -and $_ -cne 'allow' -and $_ -cne 'env' } | Select-Object -Unique
     foreach ($event in $events) {
         if ($hooks.Contains($event) -and $hooks[$event] -isnot [array]) { throw "Expected a list of $event hooks in $Path" }
         $oldGroup = if ($Before) { $Before[$event] }
@@ -135,20 +134,42 @@ function Edit-AgentHookSettings([string] $Agent, [string] $Path, $Settings, $Bef
 
     $oldAllow = if ($Before) { $Before['allow'] }
     $newAllow = if ($After) { $After['allow'] }
-    if (-not $oldAllow -and -not $newAllow) { return }
-    if (-not $Settings.Contains('permissions')) { $Settings['permissions'] = [ordered]@{} }
-    $permissions = $Settings['permissions']
-    if ($permissions -isnot [Collections.IDictionary] -or
-        ($permissions.Contains('allow') -and $permissions['allow'] -isnot [array])) {
-        throw "Expected a permissions.allow list in $Path"
+    if ($oldAllow -or $newAllow) {
+        if (-not $Settings.Contains('permissions')) { $Settings['permissions'] = [ordered]@{} }
+        $permissions = $Settings['permissions']
+        if ($permissions -isnot [Collections.IDictionary] -or
+            ($permissions.Contains('allow') -and $permissions['allow'] -isnot [array])) {
+            throw "Expected a permissions.allow list in $Path"
+        }
+        $allow = [Collections.Generic.List[object]]::new()
+        foreach ($rule in $permissions['allow']) {
+            if ($rule -cne $oldAllow -and $rule -cne $newAllow) { $allow.Add($rule) }
+        }
+        if ($newAllow) { $allow.Add($newAllow) }
+        if ($allow.Count) { $permissions['allow'] = $allow.ToArray() } else { $permissions.Remove('allow') }
+        if (-not $permissions.Count) { $Settings.Remove('permissions') }
     }
-    $allow = [Collections.Generic.List[object]]::new()
-    foreach ($rule in $permissions['allow']) {
-        if ($rule -cne $oldAllow -and $rule -cne $newAllow) { $allow.Add($rule) }
+
+    $oldEnv = if ($Before) { $Before['env'] }
+    $newEnv = if ($After) { $After['env'] }
+    if ($oldEnv -or $newEnv) {
+        if (-not $Settings.Contains('env')) { $Settings['env'] = [ordered]@{} }
+        $envMap = $Settings['env']
+        if ($envMap -isnot [Collections.IDictionary]) { throw "Expected an env object in $Path" }
+        $envKeys = @()
+        if ($oldEnv) { $envKeys += @($oldEnv.Keys) }
+        if ($newEnv) { $envKeys += @($newEnv.Keys) }
+        foreach ($key in ($envKeys | Where-Object { $_ } | Select-Object -Unique)) {
+            $oldVal = if ($oldEnv -and $oldEnv.Contains($key)) { $oldEnv[$key] } else { $null }
+            $newVal = if ($newEnv -and $newEnv.Contains($key)) { $newEnv[$key] } else { $null }
+            if ($null -ne $newVal) {
+                $envMap[$key] = $newVal
+            } elseif ($null -ne $oldVal -and $envMap.Contains($key) -and $envMap[$key] -ceq $oldVal) {
+                $envMap.Remove($key)
+            }
+        }
+        if (-not $envMap.Count) { $Settings.Remove('env') }
     }
-    if ($newAllow) { $allow.Add($newAllow) }
-    if ($allow.Count) { $permissions['allow'] = $allow.ToArray() } else { $permissions.Remove('allow') }
-    if (-not $permissions.Count) { $Settings.Remove('permissions') }
 }
 
 function Set-AgentHooks([string] $HerdrHome, [string] $State, [bool] $Enable, [bool] $CheckOnly = $false) {

@@ -46,8 +46,8 @@ agent_hook_rules() {
             {SessionStart: {hooks: [handler("start")]},
              PostToolUse: {matcher: (if $app == "codex" then "^update_plan$" else "^(TodoWrite|TaskCreate|TaskUpdate)$" end),
                            hooks: [handler("update")]}}
-            # Lets Claude Code run the fallback publisher without a prompt each step.
-            + if $app == "claude" then {allow: ("Bash(" + ("bash " + ($script | sub("/[^/]*$"; "/herdr-tasks.sh") | @sh)) + ":*)")} else {} end
+            # Ensures built-in task tools remain exposed on newer Claude Code models.
+            + if $app == "claude" then {env: {CLAUDE_CODE_ENABLE_TODO_TOOLS: "1"}} else {} end
         end'
 }
 
@@ -67,7 +67,7 @@ adjust_agent_settings() {
         else
              (if has("hooks") then .hooks else {} end) as $original
              | if ($original | type) != "object" then error("Expected a hooks object") else .hooks = $original end
-             | reduce ((($before // {}) + ($after // {})) | keys[] | select(. != "allow")) as $event (. ;
+             | reduce ((($before // {}) + ($after // {})) | keys[] | select(. != "allow" and . != "env")) as $event (. ;
                  (if .hooks | has($event) then .hooks[$event] else [] end) as $groups
                  | if ($groups | type) != "array" then error("Expected a list of " + $event + " hooks") else . end
                  | ($groups | map(select(($before[$event] == null or . != $before[$event]) and
@@ -84,6 +84,18 @@ adjust_agent_settings() {
                     + (if $newAllow == null then [] else [$newAllow] end)) as $allow
                  | .permissions = ($permissions | if $allow == [] then del(.allow) else .allow = $allow end)
                  | if .permissions == {} then del(.permissions) else . end
+               end
+             | ($before.env // null) as $oldEnv | ($after.env // null) as $newEnv
+             | if $oldEnv == null and $newEnv == null then . else
+                 (if has("env") then .env else {} end) as $env
+                 | if ($env | type) != "object" then error("Expected an env object") else . end
+                 | (reduce ((($oldEnv // {}) + ($newEnv // {})) | keys[]) as $key ($env;
+                     ($oldEnv[$key] // null) as $oldVal
+                     | ($newEnv[$key] // null) as $newVal
+                     | if $newVal != null then .[$key] = $newVal
+                       elif $oldVal != null and .[$key] == $oldVal then del(.[$key])
+                       else . end)) as $nextEnv
+                 | if $nextEnv == {} then del(.env) else .env = $nextEnv end
                end
         end' <<< "$config"
 }

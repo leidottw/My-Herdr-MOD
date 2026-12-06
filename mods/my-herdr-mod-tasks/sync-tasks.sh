@@ -6,12 +6,20 @@ task_labels() {
 }
 
 task_hook_context() {
-    local command context
-    command=$("$jq_bin" -rn --arg script "${BASH_SOURCE[0]%/*}/herdr-tasks.sh" '"bash " + ($script | @sh)')
-    context="IMPORTANT: The user tracks your progress in Herdr's Tasks sidebar. For any work taking 2 or more steps, keep a task list up to date as you start and finish each step (include completed steps). If you have a built-in task or plan tool (such as update_plan, update_steps, TaskCreate/TaskUpdate, or TodoWrite), use it; Herdr syncs it automatically. Otherwise, after each change run \`$command\` with the whole list as a JSON array on stdin, for example [{\"title\":\"Read code\",\"status\":\"completed\"},{\"title\":\"Fix bug\",\"status\":\"in_progress\"}] (status is pending, in_progress, or completed). Skip only for trivial single-step replies."
+    local context
     case "$1" in
-        agy) "$jq_bin" -cn --arg context "$context" '{injectSteps: [{systemMessage: {systemMessage: $context}}]}' ;;
-        codex|claude) "$jq_bin" -cn --arg context "$context" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}' ;;
+        agy)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always keep a concise checklist up to date using update_steps as you start and finish each step (include completed steps). Herdr syncs update_steps automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{injectSteps: [{systemMessage: {systemMessage: $context}}]}'
+            ;;
+        codex)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always maintain your plan using update_plan as you start and finish each step (include completed steps). Herdr syncs update_plan automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
+            ;;
+        claude)
+            context='IMPORTANT: The user tracks your progress in Herdr'\''s Tasks sidebar. For any work taking 2 or more steps, always create and maintain your task list using TaskCreate and TaskUpdate (or TodoWrite) as you start and finish each step (include completed steps). Herdr syncs those tools automatically. Skip only for trivial single-step replies.'
+            "$jq_bin" -cn --arg context "$context" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $context}}'
+            ;;
     esac
 }
 

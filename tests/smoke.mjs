@@ -583,15 +583,15 @@ try {
     assert.match(Buffer.from(codexHookCommand.split(" ").at(-1), "base64").toString("utf16le"), /sync-tasks/);
   } else {
     assert.ok(hookRegistry.claude);
-    const claudeHooks = json(path.join(fakeClaudeHome, "settings.json")).hooks;
+    const claudeSettings = json(path.join(fakeClaudeHome, "settings.json"));
+    const claudeHooks = claudeSettings.hooks;
     const claudeStartHook = claudeHooks.SessionStart.at(-1).hooks[0];
     assert.equal(claudeStartHook.args, undefined);
     assert.match(claudeStartHook.command, /sync-tasks\.sh/);
     assert.match(codexHookCommand, /sync-tasks/);
     assert.match(JSON.stringify(claudeHooks), /sync-tasks/);
-    const claudeAllow = json(path.join(fakeClaudeHome, "settings.json")).permissions.allow;
-    assert.equal(claudeAllow.length, 1);
-    assert.match(claudeAllow[0], /^Bash\(bash '.*herdr-tasks\.sh':\*\)$/);
+    assert.equal(claudeSettings.permissions, undefined);
+    assert.deepEqual(claudeSettings.env, { CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" });
   }
 
   const fakeHcDir = path.join(hookRoot, "hc-bin");
@@ -665,24 +665,14 @@ try {
         ], { input: JSON.stringify(payload), extraEnv });
     return JSON.parse(reply.stdout.trim());
   };
-  const runPublisher = (input, check = true) => call(windows ? host : "/bin/bash", windows
-    ? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File",
-        path.join(hookHome, "mods/my-herdr-mod-tasks/herdr-tasks.ps1")]
-    : [path.join(hookHome, "mods/my-herdr-mod-tasks/herdr-tasks.sh")], {
-    input,
-    check,
-    extraEnv: {
-      ...hookEnv,
-      PATH: [fakeHcDir, hookEnv.PATH || process.env.PATH].join(path.delimiter),
-      HC_TERMINAL_ID: "t99",
-      HERDR_TEST_LABELS: labelsFile,
-      HERDR_TEST_NODE: process.execPath,
-      HERDR_TEST_HC_JS: fakeHcJs,
-    },
-  });
 
   fs.writeFileSync(labelsFile, "{}");
   const agySession = "11111111-1111-4111-8111-111111111111";
+  const agyStart = runTaskHook("agy", "start", { conversationId: agySession, artifactDirectoryPath: hookRoot });
+  const agyContext = agyStart.injectSteps[0].systemMessage.systemMessage;
+  assert.match(agyContext, /update_steps/);
+  assert.doesNotMatch(agyContext, /herdr-tasks\.(sh|ps1)/);
+  fs.writeFileSync(labelsFile, "{}");
   const agyOut = runTaskHook("agy", "update", {
     conversationId: agySession,
     artifactDirectoryPath: hookRoot,
@@ -728,6 +718,7 @@ try {
   fs.writeFileSync(labelsFile, "{}");
   const codexStart = runTaskHook("codex", "start", { session_id: codexSession, transcript_path: "" });
   assert.match(codexStart.hookSpecificOutput.additionalContext, /update_plan/);
+  assert.doesNotMatch(codexStart.hookSpecificOutput.additionalContext, /herdr-tasks\.(sh|ps1)/);
   storedLabels = json(labelsFile).t99;
   assert.equal(storedLabels["herdr.tasks.session"], codexSession);
   assert.equal(storedLabels["herdr.tasks"], "[]");
@@ -737,6 +728,7 @@ try {
   const claudeStart = runTaskHook("claude", "start", { session_id: claudeSession });
   assert.match(claudeStart.hookSpecificOutput.additionalContext, /TaskCreate/);
   assert.match(claudeStart.hookSpecificOutput.additionalContext, /Herdr syncs/);
+  assert.doesNotMatch(claudeStart.hookSpecificOutput.additionalContext, /herdr-tasks\.(sh|ps1)/);
   storedLabels = json(labelsFile).t99;
   assert.equal(storedLabels["herdr.tasks.session"], claudeSession);
   assert.equal(storedLabels["herdr.tasks"], "[]");
@@ -764,22 +756,29 @@ try {
     { title: "Verify fix", status: "in_progress" },
   ]);
 
-  assert.match(claudeStart.hookSpecificOutput.additionalContext, /herdr-tasks\.(sh|ps1)/);
+  const hookRegistryFile = path.join(hookHome, ".my-herdr-mod/agent-hooks.json");
   if (!windows) {
-    const allowed = json(path.join(fakeClaudeHome, "settings.json")).permissions.allow[0].slice(5, -3);
-    assert.ok(claudeStart.hookSpecificOutput.additionalContext.includes("`" + allowed + "`"));
+    const claudeSettingsPath = path.join(fakeClaudeHome, "settings.json");
+    const claudeSettings = json(claudeSettingsPath);
+    claudeSettings.permissions = { allow: ["Bash(bash '/old/herdr-tasks.sh':*)"] };
+    claudeSettings.env = { KEEP_ME: "yes", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" };
+    fs.writeFileSync(claudeSettingsPath, JSON.stringify(claudeSettings));
+
+    const currentRegistry = json(hookRegistryFile);
+    currentRegistry.claude.rules.allow = "Bash(bash '/old/herdr-tasks.sh':*)";
+    delete currentRegistry.claude.rules.env;
+    fs.writeFileSync(hookRegistryFile, JSON.stringify(currentRegistry));
+
+    call("/bin/bash", [
+      path.join(hookCheckout, "deploy.sh"),
+      "--home",
+      hookHome,
+      "enable-hooks",
+    ], { extraEnv: hookEnv });
+    const upgradedClaude = json(claudeSettingsPath);
+    assert.equal(upgradedClaude.permissions, undefined);
+    assert.deepEqual(upgradedClaude.env, { KEEP_ME: "yes", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" });
   }
-  assert.match(runPublisher(JSON.stringify([
-    { title: "Plan it", status: "completed" },
-    { title: "Ship it", status: "in_progress" },
-  ])).stdout, /2 tasks/);
-  storedLabels = json(labelsFile).t99;
-  assert.deepEqual(JSON.parse(storedLabels["herdr.tasks"]), [
-    { title: "Plan it", status: "completed" },
-    { title: "Ship it", status: "in_progress" },
-  ]);
-  assert.notEqual(runPublisher("not json", false).status, 0);
-  assert.deepEqual(JSON.parse(json(labelsFile).t99["herdr.tasks"]).length, 2);
 
   if (windows) {
     call(host, [
@@ -804,14 +803,17 @@ try {
     ], { extraEnv: hookEnv });
   }
   const hookLayout = path.join(hookHome, "layouts/my-herdr-mod.json");
-  const hookRegistryFile = path.join(hookHome, ".my-herdr-mod/agent-hooks.json");
   for (let attempt = 0; attempt < 120; attempt++) {
     if (!fs.existsSync(hookLayout) && !fs.existsSync(hookRegistryFile)) break;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   assert.ok(!fs.existsSync(hookLayout));
   assert.ok(!fs.existsSync(hookRegistryFile));
-  if (!windows) assert.equal(json(path.join(fakeClaudeHome, "settings.json")).permissions, undefined);
+  if (!windows) {
+    const uninstalledClaude = json(path.join(fakeClaudeHome, "settings.json"));
+    assert.equal(uninstalledClaude.permissions, undefined);
+    assert.deepEqual(uninstalledClaude.env, { KEEP_ME: "yes" });
+  }
 
   console.log("Bootstrap, layout selection, release and branch updates, consent, and uninstall passed.");
 } finally {
